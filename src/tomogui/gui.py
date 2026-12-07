@@ -1343,13 +1343,24 @@ class TomoGUI(QWidget):
             out.append(a)
         return out
 
-    def _inject_recon_folder(self, cmd):
-        """Append ``--out-path-name <recon folder>`` to every tomocupy
-        invocation so new recons land in the location the Recon Folder bar
-        points at. Stripped first to avoid duplicate flags if the user also
-        ticked --out-path-name on the Data tab (argparse would keep ours).
+    def _inject_recon_folder(self, cmd, proj_file=None):
+        """Append ``--out-path-name <per-dataset path>`` to every tomocupy
+        invocation so new recons land in the Recon Folder bar's location.
 
-        No-op for non-tomocupy commands (tomolog, tomolog-help, …) so the
+        tomocupy treats --out-path-name as a per-dataset path STEM (see
+        tomocupy/dataio/writer.py: init_output_files* uses the value
+        verbatim as fnameout, then appends '/recon' for try). A bare
+        folder like /data2/TEST therefore makes tomocupy write to
+        /data2/TEST as if TEST were the recon name — so we must inject
+        a per-file path that matches what view_try / view_full expect
+        to read back:
+
+            try  -> <recon_folder>/try_center/<basename>
+                    (tomocupy appends '/recon' → <P>/recon_NNN.tiff)
+            full -> <recon_folder>/<basename>_rec
+                    (tomocupy writes files/.h5 at that stem)
+
+        No-op for non-tomocupy commands (tomolog, tomolog-help) so the
         tomolog CLI isn't passed a flag it doesn't understand.
         """
         if not cmd or not isinstance(cmd, list):
@@ -1368,8 +1379,25 @@ class TomoGUI(QWidget):
         folder = self._recon_folder() if hasattr(self, '_recon_folder') else ""
         if not folder:
             return cmd
+        if not proj_file:
+            # Without a dataset name we can't build a per-file stem —
+            # skip rather than clobber everything into one path.
+            return cmd
+
+        # Detect try vs full reconstruction from --reconstruction-type.
+        rtype = "full"
+        for i, tok in enumerate(cmd):
+            if tok == "--reconstruction-type" and i + 1 < len(cmd):
+                rtype = cmd[i + 1].strip().lower()
+                break
+        basename = os.path.splitext(os.path.basename(proj_file))[0]
+        if rtype == "try":
+            out = os.path.join(folder, "try_center", basename)
+        else:
+            out = os.path.join(folder, f"{basename}_rec")
+
         cmd = self._strip_flag(cmd, "--out-path-name")
-        return cmd + ["--out-path-name", folder]
+        return cmd + ["--out-path-name", out]
 
     def _apply_ai_cor(self, cmd, ai_search_method=None):
         """Return ``cmd`` with the AI-COR flags applied *last*. Any stale
@@ -4073,8 +4101,9 @@ class TomoGUI(QWidget):
         # Honor the Recon Folder bar for every tomocupy invocation —
         # otherwise tomocupy writes to its own default (<data>_rec) and
         # the custom location the user set in the bar only affects
-        # VIEWING, not NEW recons.
-        cmd = self._inject_recon_folder(cmd)
+        # VIEWING, not NEW recons. Needs proj_file to build the per-
+        # dataset path tomocupy treats --out-path-name as.
+        cmd = self._inject_recon_folder(cmd, proj_file=proj_file)
 
         scan_id = None
         if proj_file:
