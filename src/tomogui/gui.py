@@ -1343,6 +1343,34 @@ class TomoGUI(QWidget):
             out.append(a)
         return out
 
+    def _inject_recon_folder(self, cmd):
+        """Append ``--out-path-name <recon folder>`` to every tomocupy
+        invocation so new recons land in the location the Recon Folder bar
+        points at. Stripped first to avoid duplicate flags if the user also
+        ticked --out-path-name on the Data tab (argparse would keep ours).
+
+        No-op for non-tomocupy commands (tomolog, tomolog-help, …) so the
+        tomolog CLI isn't passed a flag it doesn't understand.
+        """
+        if not cmd or not isinstance(cmd, list):
+            return cmd
+        # Resolve the executable name after any "env …" prefix wrappers.
+        exe = None
+        for tok in cmd:
+            if tok.startswith("-") or "=" in tok:
+                continue
+            if tok == "env":
+                continue
+            exe = os.path.basename(tok)
+            break
+        if exe != "tomocupy":
+            return cmd
+        folder = self._recon_folder() if hasattr(self, '_recon_folder') else ""
+        if not folder:
+            return cmd
+        cmd = self._strip_flag(cmd, "--out-path-name")
+        return cmd + ["--out-path-name", folder]
+
     def _apply_ai_cor(self, cmd, ai_search_method=None):
         """Return ``cmd`` with the AI-COR flags applied *last*. Any stale
         ``--rotation-axis-*`` / ``--ai-search-method`` / infer flags the
@@ -4042,6 +4070,12 @@ class TomoGUI(QWidget):
         wait: whether to wait for the process to finish, if False, return QProcess object immediately, if True, return exit code when finished
         cuda_devices: str, e.g. "0", "1" for GPU tomocupy use
         """
+        # Honor the Recon Folder bar for every tomocupy invocation —
+        # otherwise tomocupy writes to its own default (<data>_rec) and
+        # the custom location the user set in the bar only affects
+        # VIEWING, not NEW recons.
+        cmd = self._inject_recon_folder(cmd)
+
         scan_id = None
         if proj_file:
             try:
