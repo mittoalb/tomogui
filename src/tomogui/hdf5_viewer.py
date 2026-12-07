@@ -147,6 +147,46 @@ class MetadataViewer(QtWidgets.QWidget):
         super().__init__(parent)
         self._build_ui()
 
+    @staticmethod
+    def _readable_table_style():
+        """Dark palette with explicit colors — relying on Qt's palette
+        roles produced white-on-white cells on some builds because the
+        table inherited the background from one role and the text from
+        another. Hardcode dark bg + light fg so it's always readable."""
+        return (
+            "QTableWidget, QTreeWidget {"
+            "  font-size: 11pt;"
+            "  color: #e8e8e8;"
+            "  background-color: #2b2b2b;"
+            "  alternate-background-color: #333333;"
+            "  gridline-color: #555;"
+            "  selection-background-color: #1a8cff;"
+            "  selection-color: white;"
+            "}"
+            "QTableWidget::item, QTreeWidget::item {"
+            "  padding: 4px 8px;"
+            "  color: #e8e8e8;"
+            "}"
+            "QHeaderView {"
+            "  background-color: #3a3a3a;"
+            "}"
+            "QHeaderView::section {"
+            "  background-color: #3a3a3a;"
+            "  color: #f0f0f0;"
+            "  font-weight: bold;"
+            "  font-size: 11pt;"
+            "  padding: 6px 8px;"
+            "  border: none;"
+            "  border-right: 1px solid #555;"
+            "  border-bottom: 1px solid #555;"
+            "}"
+            "QTableCornerButton::section {"
+            "  background-color: #3a3a3a;"
+            "  border: none;"
+            "}"
+            "QTreeView::branch { background: transparent; }"
+        )
+
     def _build_ui(self):
         """Build the metadata viewer interface"""
         layout = QtWidgets.QVBoxLayout(self)
@@ -175,12 +215,22 @@ class MetadataViewer(QtWidgets.QWidget):
         self.metadata_table.setColumnCount(3)
         self.metadata_table.setHorizontalHeaderLabels(['Path/Attribute', 'Value', 'Type'])
         self.metadata_table.horizontalHeader().setStretchLastSection(False)
-        self.metadata_table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
-        self.metadata_table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.Interactive)
+        self.metadata_table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Interactive)
+        self.metadata_table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
         self.metadata_table.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
+        # Default column widths so the long HDF5 paths aren't squeezed to
+        # 60 px by Qt's "share equally" starting layout.
+        self.metadata_table.setColumnWidth(0, 360)
         self.metadata_table.setAlternatingRowColors(True)
         self.metadata_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.metadata_table.setSortingEnabled(True)
+        # Readable row height + font; palette-driven colours so both the
+        # bright and dark themes get a legible alternating pattern.
+        self.metadata_table.setStyleSheet(self._readable_table_style())
+        self.metadata_table.verticalHeader().setDefaultSectionSize(26)
+        self.metadata_table.verticalHeader().setVisible(False)
+        self.metadata_table.setWordWrap(False)
+        self.metadata_table.setShowGrid(True)
         metadata_layout.addWidget(self.metadata_table)
 
         # Export button
@@ -198,6 +248,9 @@ class MetadataViewer(QtWidgets.QWidget):
         self.structure_tree = QtWidgets.QTreeWidget()
         self.structure_tree.setHeaderLabels(['Path', 'Type', 'Shape', 'Dtype'])
         self.structure_tree.setAlternatingRowColors(True)
+        self.structure_tree.setStyleSheet(self._readable_table_style())
+        self.structure_tree.header().setDefaultSectionSize(180)
+        self.structure_tree.header().setStretchLastSection(True)
         structure_layout.addWidget(self.structure_tree)
 
         self.tab_widget.addTab(structure_widget, "File Structure")
