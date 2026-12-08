@@ -2779,36 +2779,40 @@ class TomoGUI(QWidget):
                 "epoch_26.pt in TANGS's training checkpoint tree. "
                 "DIFFERENT architecture from the FINE model — do not "
                 "cross-wire the two paths.")
-        # Site defaults are a single coarse level: `0.05` + `10`. One level
-        # means tomocupy's `try_recon_ai_full` loop runs once (loop length =
-        # len(bin_sizes) = 1), skipping the biased Level 2 model. Level 1
-        # picks a ~80 px bin in a ±404 px window around the seed, then the
-        # fine sub-stage inherits that range and searches ±40 px — wide
-        # enough that the FINE model has non-plateau candidates on both
-        # sides and picks a clear maximum instead of saturating.
+        # Full-range hierarchical search, as recommended by the tomocupy AI
+        # maintainer since tomocupy main flipped its defaults (2026-11-27):
+        # --use-relative-bin-size --bin-infer-bin-sizes 0.05,0.0125
+        # --bin-infer-bin-counts 20,4. Without --use-relative-bin-size the
+        # sizes are read as PIXELS (0.05 px bins → a half-pixel search that
+        # just returns the seed), and newer tomocupy defaults it to off, so
+        # it is always sent. 20 x 0.05 = the whole detector width.
         # HARD CONSTRAINT: both lists must have equal length (tomocupy
         # exits on mismatch). If you change one, change the other.
         # NO BRACKETS — tomocupy's list parsers reject "[0.05]" with
         # `invalid list_of_floats value`. Comma-separated bare values only.
         # include=False → shipped on every FULL run without needing a tick.
+        add_check_b("--use-relative-bin-size", include=False, default_checked=True,
+                    tip="Read --bin-infer-bin-sizes as fractions of the "
+                        "projection width. Required for the defaults below; "
+                        "untick only to give bin sizes in pixels.")
         add_line_b("--bin-infer-bin-sizes",
-                   placeholder="0.05",
-                   default_text="0.05",
+                   placeholder="0.05,0.0125",
+                   default_text="0.05,0.0125",
                    include=False,
                    tip="Bin width per coarse level, as a FRACTION of the "
-                       "detector width (0.0–1.0). Comma-separated, no "
-                       "brackets. Default 0.05 → 80.8 px per bin on a "
-                       "1616-px detector, single-level search. Must have "
-                       "the same length as --bin-infer-bin-counts.")
+                       "detector width (with --use-relative-bin-size). "
+                       "Comma-separated, no brackets. Default 0.05,0.0125 → "
+                       "80.8 px then 20.2 px bins on a 1616-px detector. Must "
+                       "have the same length as --bin-infer-bin-counts.")
         add_line_b("--bin-infer-bin-counts",
-                   placeholder="10",
-                   default_text="10",
+                   placeholder="20,4",
+                   default_text="20,4",
                    include=False,
                    tip="Number of bins per coarse level. Must be even. "
-                       "Comma-separated, no brackets. Default 10 → 10 × "
-                       "0.05 × detector = 50% of the detector width searched "
-                       "around the seed (±5 bins). Must have the same "
-                       "length as --bin-infer-bin-sizes.")
+                       "Comma-separated, no brackets. Default 20,4 → level 1 "
+                       "covers the whole detector width (20 × 0.05), level 2 "
+                       "refines over 4 bins. Must have the same length as "
+                       "--bin-infer-bin-sizes.")
         add_spin_b("--bin-infer-num-frames", 1, 1024, step=1, default=2,
                    tip="Frames aggregated per bin.")
         add_line_b("--bin-infer-num-windows",
