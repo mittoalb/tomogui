@@ -54,12 +54,18 @@ def _make_session(args, model_required: bool = False) -> H.Session:
         _die("could not infer data folder — pass --data-folder or a file "
              "inside one")
     model = getattr(args, "model", None)
+    bin_model = getattr(args, "bin_model", None)
+    method = getattr(args, "ai_search_method", "fine")
     if model_required and not (model and os.path.isfile(model)):
         _die(f"AI operation requires --model pointing at valid weights "
              f"(got {model!r})")
+    if model_required and method == "full" and not (bin_model and os.path.isfile(bin_model)):
+        _die(f"--ai-search-method full also requires --bin-model pointing at "
+             f"the FULL model weights (got {bin_model!r})")
     return H.Session(
         data_folder=data_folder,
         model_path=model,
+        bin_model_path=bin_model,
         recon_way=getattr(args, "recon_way", "recon"),
         ai_search_method=getattr(args, "ai_search_method", "fine"),
         gpu=getattr(args, "gpu", None),
@@ -515,8 +521,13 @@ def _add_common_recon_args(p, with_data_folder: bool = True):
 
 def _add_ai_args(p):
     p.add_argument("--model",
-                   help="Path to DINOv2 model weights (.pth). Required for "
-                        "AI operations")
+                   help="Path to the FINE model weights (.pth/.pt), sent as "
+                        "--infer-model-path. Required for AI operations")
+    p.add_argument("--bin-model",
+                   help="Path to the FULL model weights (.pth/.pt), sent as "
+                        "--bin-infer-model-path. Required with "
+                        "--ai-search-method full; a different architecture "
+                        "from --model")
     p.add_argument("--ai-search-method", choices=["fine", "full"],
                    default="fine",
                    help="tomocupy --ai-search-method (default: fine)")

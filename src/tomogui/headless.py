@@ -51,8 +51,13 @@ class Session:
     """Configuration bundle for a tomogui headless session.
 
     ``data_folder``  — directory containing the source ``.h5`` projection files.
-    ``model_path``   — DINOv2 weights for tomocupy's AI COR finder. Optional;
-                       AI operations return an error if unset.
+    ``model_path``   — FINE model weights (``--infer-model-path``) for
+                       tomocupy's AI COR finder. Optional; AI operations
+                       return an error if unset.
+    ``bin_model_path`` — FULL model weights (``--bin-infer-model-path``),
+                       needed only for ``ai_search_method='full'``. It is a
+                       different architecture from the FINE model, so the
+                       two paths must not point at the same file.
     ``recon_way``    — ``recon`` (chunked z) or ``recon_steps`` (chunked z+θ).
     ``ai_search_method`` — ``fine`` (default) or ``full`` (multi-stage bin refine).
     ``gpu``          — GPU index for CUDA_VISIBLE_DEVICES on launched subprocesses.
@@ -62,6 +67,7 @@ class Session:
     """
     data_folder: str
     model_path: str | None = None
+    bin_model_path: str | None = None
     recon_way: str = "recon"
     ai_search_method: str = "fine"
     gpu: int | None = None
@@ -71,6 +77,8 @@ class Session:
         self.data_folder = str(self.data_folder)
         if self.model_path:
             self.model_path = str(self.model_path)
+        if self.bin_model_path:
+            self.bin_model_path = str(self.bin_model_path)
 
 
 # ---------------------------------------------------------------------------
@@ -202,8 +210,13 @@ def get_cor(data_folder: str, proj_file: str) -> float | None:
 # ---------------------------------------------------------------------------
 
 def read_ai_cor(data_folder: str, proj_file: str) -> float | None:
-    """Parse the last value from ``try_center/{proj}/center_of_rotation.txt``
-    (tomocupy's AI writes this). Returns None if absent/unparseable."""
+    """Read the AI COR from ``try_center/{proj}/center_of_rotation.txt``.
+
+    tomocupy writes one line per candidate centre tied for the top score
+    and uses their mean (tomocupy/ai/inference.py), so average every line
+    — the last line alone is just one of the tied candidates. Same logic
+    as ``MainWindow._read_ai_cor_from_try_dir``. Returns None if
+    absent/unparseable."""
     p = os.path.join(try_dir_of(data_folder, proj_file),
                      "center_of_rotation.txt")
     if not os.path.isfile(p):
@@ -211,17 +224,21 @@ def read_ai_cor(data_folder: str, proj_file: str) -> float | None:
     try:
         with open(p) as f:
             lines = [ln.strip() for ln in f if ln.strip()]
-        if not lines:
-            return None
-        return float(lines[-1].split()[-1])
-    except (OSError, ValueError):
+    except OSError:
         return None
+    vals = []
+    for ln in lines:
+        try:
+            vals.append(float(ln.split()[-1]))
+        except ValueError:
+            continue
+    return sum(vals) / len(vals) if vals else None
 
 
 def clear_stale_ai_cor(data_folder: str, proj_file: str) -> None:
     """Delete ``center_of_rotation.txt`` for a proj before a new AI run —
-    tomocupy appends, so leftover values from a previous run would confuse
-    the last-line parse in :func:`read_ai_cor`."""
+    tomocupy appends, so leftover values from a previous run would be
+    averaged in by :func:`read_ai_cor`."""
     p = os.path.join(try_dir_of(data_folder, proj_file),
                      "center_of_rotation.txt")
     if os.path.isfile(p):
@@ -338,7 +355,9 @@ def _strip_flag(cmd: list[str], flag: str) -> list[str]:
     for a in cmd:
         if skip:
             skip = False
-            continue
+            # store-true flags take no value: keep a following flag
+            if not str(a).startswith("--"):
+                continue
         if a == flag:
             skip = True
             continue
@@ -346,32 +365,51 @@ def _strip_flag(cmd: list[str], flag: str) -> list[str]:
     return out
 
 
-def build_ai_cor_args(model_path: str, ai_search_method: str = "fine") -> list[str]:
+# Full-range hierarchical search used by the GUI's AI COR tab: bin sizes
+# are fractions of the projection width (--use-relative-bin-size), 20 bins
+# of 5 % cover the whole detector, then 4 bins of 1.25 % refine.
+FULL_SEARCH_DEFAULTS = ["--use-relative-bin-size",
+                        "--bin-infer-bin-sizes", "0.05,0.0125",
+                        "--bin-infer-bin-counts", "20,4"]
+
+
+def build_ai_cor_args(model_path: str, ai_search_method: str = "fine",
+                      bin_model_path: str | None = None) -> list[str]:
     """CLI flags that enable tomocupy's built-in AI COR finder.
 
-    Both ``--infer-model-path`` and ``--bin-infer-model-path`` are passed —
-    the ``full`` method's multi-stage refinement uses the latter, but its
-    final ``run_rec`` call still reads the former. See
-    ``MainWindow._ai_cor_args`` in the GUI for the same rationale.
+    ``fine`` needs the FINE model (``--infer-model-path``). ``full`` also
+    needs the FULL model (``--bin-infer-model-path``) for its coarse bin
+    levels; its final fine stage still reads ``--infer-model-path``. The two
+    models have different architectures, so they are separate arguments.
     """
     if not model_path or not os.path.exists(model_path):
         raise ValueError(f"AI model path invalid: {model_path!r}")
-    return [
+    args = [
         "--rotation-axis-method", "ai",
         "--ai-search-method", ai_search_method,
         "--infer-model-path", model_path,
-        "--bin-infer-model-path", model_path,
     ]
+    if ai_search_method == "full":
+        if not bin_model_path or not os.path.exists(bin_model_path):
+            raise ValueError("ai_search_method 'full' needs the FULL model "
+                             f"(bin_model_path), got {bin_model_path!r}")
+        args += ["--bin-infer-model-path", bin_model_path]
+    return args
 
 
 def apply_ai_cor(cmd: list[str], model_path: str,
-                 ai_search_method: str = "fine") -> list[str]:
+                 ai_search_method: str = "fine",
+                 bin_model_path: str | None = None) -> list[str]:
     """Strip stale AI flags from ``cmd`` and re-append them last so argparse's
-    last-wins tie-break selects the AI values."""
-    ai = build_ai_cor_args(model_path, ai_search_method)
+    last-wins tie-break selects the AI values. For ``full``, the GUI's
+    full-range bin settings are added unless ``cmd`` already sets bin sizes
+    (e.g. through ``Session.extra_args``)."""
+    ai = build_ai_cor_args(model_path, ai_search_method, bin_model_path)
     for f in ("--rotation-axis-method", "--ai-search-method",
               "--infer-model-path", "--bin-infer-model-path"):
         cmd = _strip_flag(cmd, f)
+    if ai_search_method == "full" and "--bin-infer-bin-sizes" not in cmd:
+        ai += FULL_SEARCH_DEFAULTS
     return cmd + ai
 
 
@@ -419,7 +457,14 @@ def build_ai_try_cmd(proj_file: str, session: Session,
     if seed is not None:
         cmd += ["--rotation-axis", f"{float(seed):.6g}"]
     cmd += list(session.extra_args)
-    return apply_ai_cor(cmd, session.model_path, session.ai_search_method)
+    cmd = apply_ai_cor(cmd, session.model_path, session.ai_search_method,
+                       session.bin_model_path)
+    # Under recon_steps, preprocess once in level 1 and reuse it for level 2
+    # and the fine stage instead of re-reading the whole dataset each time.
+    if (session.ai_search_method == "full" and session.recon_way == "recon_steps"
+            and "--bin-infer-cache-preprocessed" not in cmd):
+        cmd.append("--bin-infer-cache-preprocessed")
+    return cmd
 
 
 # ---------------------------------------------------------------------------

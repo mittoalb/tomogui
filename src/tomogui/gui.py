@@ -1,4 +1,4 @@
-import os, glob, json, shutil
+import os, glob, json, shutil, time
 
 # HDF5 file locking on NFS is broken (returns EAGAIN even when nothing holds
 # the file). Disable it globally in this process AND its subprocesses BEFORE
@@ -1400,9 +1400,15 @@ class TomoGUI(QWidget):
         #add_line("--nsino", "0.5 or [0,0.9]") #opt-in via checkbox
 #       add_dspin("--rotation-axis", -1e9, 1e9, step=0.01, default=-1.0)
 #       add_combo("--rotation-axis-auto", ["manual","auto"], default="manual")
-        add_combo("--rotation-axis-method", ["sift","vo"], default="sift") #opt-in via checkbox
+        add_combo("--rotation-axis-method", ["sift","vo","entropy"], default="sift") #opt-in via checkbox
+        add_dspin("--rotation-axis-entropy-mask", 0.0, 1.0, step=0.05, default=0.9,
+                  tip="Fraction of the reconstruction used by the entropy "
+                      "COR method (--rotation-axis-method entropy).")
         add_line("--rotation-axis-pairs", "[0,1499] or [0,1499,749,2249]")
         add_dspin("--rotation-axis-sift-threshold", 0.0, 1.0, step=0.01, default=0.5)
+        add_check("--save-test-results",
+                  tip="Write the AI COR search scores to test_results.json "
+                      "next to the reconstruction.")
 
 
         # Misc / algorithm
@@ -1422,7 +1428,10 @@ class TomoGUI(QWidget):
         for a in cmd:
             if skip:
                 skip = False
-                continue
+                # Store-true flags (e.g. --bin-infer-cache-preprocessed)
+                # take no value: don't swallow the next flag with them.
+                if not str(a).startswith("--"):
+                    continue
             if a == flag:
                 skip = True
                 continue
@@ -1509,7 +1518,25 @@ class TomoGUI(QWidget):
         strip_flags.update(f for f in tab_flags if f.startswith("--"))
         for flag in strip_flags:
             cmd = self._strip_flag(cmd, flag)
-        return cmd + ai_flags + tab_flags
+        cmd = cmd + ai_flags + tab_flags
+        # Under recon_steps every stage of a FULL search (level 1, level 2,
+        # fine) otherwise re-reads and re-preprocesses the whole dataset —
+        # ~1 min per stage on a 28 GB scan, far worse when jobs overlap.
+        # With this flag tomocupy preprocesses once in level 1 and reuses the
+        # result (the backprojection only reads it). Peak RAM is unchanged;
+        # the preprocessed volume is just held until the search finishes.
+        cache_flag = "--bin-infer-cache-preprocessed"
+        if (ai_search_method == "full" and self._cmd_subcommand(cmd) == "recon_steps"
+                and cache_flag not in cmd):
+            cmd.append(cache_flag)
+        return cmd
+
+    def _cmd_subcommand(self, cmd):
+        """tomocupy subcommand (recon / recon_steps) of ``cmd``, or None."""
+        for i, tok in enumerate(cmd[:-1]):
+            if os.path.basename(str(tok)) == "tomocupy":
+                return str(cmd[i + 1])
+        return None
 
     def _ai_cor_args(self, ai_search_method="fine"):
         """Return tomocupy CLI flags that turn on its built-in AI COR finder
@@ -1902,15 +1929,28 @@ class TomoGUI(QWidget):
             _add_row(flag, "dspin", w, default=default, include=include)
 
         # Phase retrieval   
-        add_combo("--retrieve-phase-method", ["none","paganin","Gpaganin"], default="none")
-        add_dspin("--pixel-size", 0.0, 1e9, step=0.01, default=0.0)        
-        add_dspin("--energy", 0.0, 1e6, step=0.1, default=0.0)
+        # Phase retrieval only runs under `recon_steps` — tomocupy's `recon`
+        # forces --retrieve-phase-method none (see _warn_recon_ignored).
+        add_combo("--retrieve-phase-method",
+                  ["none","paganin","Gpaganin","FourierFilter","farago"], default="none")
+        add_dspin("--pixel-size", 0.0, 1e9, step=0.01, default=0.0)
+        # Default matches tomocupy (20 keV): 0 keV makes Paganin divide by zero.
+        add_dspin("--energy", 0.0, 1e6, step=0.1, default=20.0)
         add_dspin("--propagation-distance", 0.0, 1e6, step=0.1, default=0.0)        
         add_dspin("--retrieve-phase-W", 0.0, 1.0, step=0.0001,default=0.0002)
         add_dspin("--retrieve-phase-alpha", 0.0, 1e6, step=0.0001,default=0.0)
         add_dspin("--retrieve-phase-delta-beta", 0.0, 1e9, step=0.1,default=1500.0)
         add_spin("--retrieve-phase-pad", 0, 1024, step=1,default=1)
-  
+        # FourierFilter method parameters (tomocupy defaults).
+        add_dspin("--FFratio", 0.0, 1e9, step=1.0, default=100.0,
+                  tip="FourierFilter: filter ratio.")
+        add_dspin("--FFdim", 1.0, 2.0, step=1.0, default=2.0,
+                  tip="FourierFilter: filter dimensionality (1 or 2).")
+        add_spin("--FFlog", 0, 1, step=1, default=0,
+                  tip="FourierFilter: 1 = filter the log of the data.")
+        add_dspin("--FFpad", 0.0, 1e6, step=1.0, default=150.0,
+                  tip="FourierFilter: padding in pixels.")
+
         self.tabs.addTab(phase_tab, "Phase")
 
     def _gather_phase_args(self):
@@ -1930,12 +1970,8 @@ class TomoGUI(QWidget):
             elif kind == "spin":
                 args += [flag, str(w.value())]
             elif kind == "dspin":
-                if bool(w.value()) != "None":
-                    args += [flag, str(w.value())]
-                else:
-                    pass
-
-        return args        
+                args += [flag, str(w.value())]
+        return args
 
     # ===== RINGS TAB =====
     def _build_rings_tab(self):
@@ -2051,11 +2087,13 @@ class TomoGUI(QWidget):
         add_combo("--remove-stripe-method", ["none","fw","ti","vo-all"], default="fw") #opt-in via checkbox
         add_combo("--fw-filter", ["haar","db5","sym5","sym16"], default="sym16")
         add_spin("--fw-level", 0, 64, step=1, default=7)
-        add_check("--fw-pad")
+        # --fw-pad is not offered: tomocupy declares it store_true with
+        # default True, so padding is always on and a checkbox can't disable it.
         add_dspin("--fw-sigma", 0.0, 100.0, step=0.1, default=1.0)
         add_dspin("--ti-beta", 0.0, 1.0, step=0.001, default=0.022)
         add_dspin("--ti-mask", 0.0, 1.0, step=0.01, default=1.0)
-        add_spin("--vo-all-dim", 1, 3, step=1, default=1)
+        add_spin("--vo-all-dim", 1, 2, step=1, default=1,
+                 tip="1 = 1D median filter, 2 = 2D median filter.")
         add_spin("--vo-all-la-size", 1, 4096, step=2, default=61)
         add_spin("--vo-all-sm-size", 1, 4096, step=2, default=21)
         add_dspin("--vo-all-snr", 0.0, 100.0, step=0.1, default=3.0)
@@ -2078,6 +2116,12 @@ class TomoGUI(QWidget):
                 if w.isChecked():
                     args += [flag]
             elif kind == "spin":
+                if flag == "--vo-all-dim" and w.value() == 1:
+                    # tomocupy declares --vo-all-dim without a type, so a
+                    # command-line "1" arrives as a string and fails its
+                    # `dim == 1` test, running the 2D filter instead. Its
+                    # built-in default is the int 1, so omit the flag.
+                    continue
                 args += [flag, str(w.value())]
             elif kind == "dspin":
                 args += [flag, str(w.value())]
@@ -2337,7 +2381,14 @@ class TomoGUI(QWidget):
         add_line("--dark-file-name", "/path/dark.h5")
         add_line("--flat-file-name", "/path/flat.h5")
         add_line("--out-path-name", "/path/out")
-        add_combo("--save-format", ["h5nolinks","h5","h5sino","tiff"], default="h5nolinks") #opt-in via checkbox
+        # tomocupy's current formats: h5 = one self-contained file (default;
+        # formerly 'h5nolinks'), h5links = virtual dataset over a _parts/ dir
+        # (what 'h5' used to mean), h5sino = projection-domain output, zarr.
+        add_combo("--save-format", ["h5","h5links","h5sino","tiff","zarr"], default="h5") #opt-in via checkbox
+        add_combo("--zarr-compression", ["blosclz","lz4","zstd"], default="blosclz",
+                  tip="Compressor for --save-format zarr.")
+        add_line("--zarr-chunk", "8,64,64",
+                 tip="Chunk shape for --save-format zarr (z,y,x).")
         add_check("--config-update")
         add_line("--logs-home", "/home/user/logs") #opt-in via checkbox
         add_check("--verbose") #opt-in via checkbox
@@ -2476,8 +2527,9 @@ class TomoGUI(QWidget):
             _add_row(flag, "dspin", w, default=default, include=include)
 
         # Perfomance related settings
-        # Clear output folder before each run — always included, defaults True so
-        # stale partial reconstructions don't linger; user can flip to False.
+        # Clear output folder before each run — opt-in via its checkbox. When
+        # ticked the value defaults to True so stale partial reconstructions
+        # don't linger; unticked, tomocupy's own default (False) applies.
         add_combo("--clear-folder", ["False","True"], default="True")
         add_combo("--dtype", ["float32","float16"], default="float32") #opt-in via checkbox
         add_spin("--start-column", 0, 10_000_000, step=1, default=0) #opt-in via checkbox
@@ -2736,8 +2788,14 @@ class TomoGUI(QWidget):
             placeholder="Path to FINE model weights (.pth/.pt)",
             tip="Path to the FINE model checkpoint used by the "
                 "single-stage inference_pipeline (fine search mode).")
-        add_check_f("--infer-use-8bits", default_checked=True,
-                    tip="Requantize pixels to 8 bits before inference.")
+        # --infer-use-8bits / --bin-infer-use-8bits are not offered: tomocupy
+        # declares them store_true with default True, so requantization is
+        # always on and an unticked checkbox would not turn it off.
+        add_combo_f("--infer-binning", ["0", "1", "2", "3"], default="0",
+                    tip="Binning (2^n) used for the FINE AI search. tomocupy "
+                        "swaps --binning for this value during the search, "
+                        "so the Reconstruction tab's --binning does not "
+                        "apply here. Default 0 = full resolution.")
         # tomocupy's `list_of_floats` / `list_of_ints` CLI parsers want
         # bare comma-separated values — passing "[1,2,4]" is rejected with
         # `invalid list_of_floats value: '[1,2,4]'`. Placeholders & defaults
@@ -2835,17 +2893,20 @@ class TomoGUI(QWidget):
                     tip="Which cache the bin AI reads from.")
         add_spin_b("--bin-infer-seed-number", 0, 1_000_000, step=1, default=10,
                    tip="RNG seed for reproducibility (bin mode).")
-        add_check_b("--bin-infer-use-8bits", default_checked=True,
-                    tip="Requantize pixels to 8 bits (bin mode).")
+        add_combo_b("--bin-infer-binning", ["0", "1", "2", "3"], default="0",
+                    tip="Binning (2^n) used for the coarse FULL search levels. "
+                        "Like --infer-binning, it replaces --binning during "
+                        "the search. Default 0 = full resolution.")
         add_check_b("--bin-infer-save-intermediate-data",
                     tip="Save per-slice bin predictions to range_predicts_all.npz.")
         # New in stang292/tomocupy@develop: cache the preprocessed stack so
         # a two-stage full search doesn't redo preprocessing between stages.
         # Costs RAM but saves wall-clock on big datasets.
         add_check_b("--bin-infer-cache-preprocessed",
-                    tip="Cache the preprocessed projection stack between the "
-                        "two refinement stages of 'full' search. Saves time "
-                        "on large datasets at the cost of extra RAM.")
+                    tip="Preprocess the projections once and reuse them for "
+                        "every stage of a 'full' search instead of re-reading "
+                        "the dataset each time. Only affects recon_steps, and "
+                        "the GUI turns it on automatically there.")
         add_line_b("--bin-infer-input-dir",
                    placeholder="/path/to/tiff/dir or blank")
         add_line_b("--bin-infer-batch-list",
@@ -3564,12 +3625,18 @@ class TomoGUI(QWidget):
             elif kind == "dspin":
                 w.setValue(float(val))
             elif kind == "combo":
+                # tomocupy renamed --save-format h5nolinks to h5; params saved
+                # by older tomogui versions still carry the old spelling.
+                if str(val) == "h5nolinks" and w.findText("h5") >= 0:
+                    val = "h5"
                 idx = w.findText(str(val))
                 if idx >= 0:
                     w.setCurrentIndex(idx)
             elif kind == "line":
                 w.setText(str(val))
             elif kind == "check":
+                if isinstance(val, str):
+                    val = val.strip().lower() in ("1", "true", "yes", "on")
                 w.setChecked(bool(val))
         except Exception:
             pass
@@ -3795,7 +3862,7 @@ class TomoGUI(QWidget):
 
         Returns a dict::
 
-            {'kind': 'h5' | 'tiff' | None,
+            {'kind': 'h5' | 'tiff' | 'zarr' | None,
             'h5_path': str | None,
             'tiff_files': list[str],
             'n_slices': int,
@@ -3829,6 +3896,11 @@ class TomoGUI(QWidget):
                     n1, n2 = 0, len(tiffs) - 1
                 result.update(kind='tiff', tiff_files=tiffs,
                               n_slices=len(tiffs), range=(n1, n2))
+                return result
+        # --save-format zarr writes a multiscale store at <base>.zarr; it
+        # is reported so status/messages are right, but not displayed.
+        if os.path.isdir(f"{base}.zarr"):
+            result.update(kind='zarr', h5_path=f"{base}.zarr")
         return result
 
     def _auto_contrast_for_file(self, proj_file, lo_pct=5, hi_pct=95):
@@ -4142,8 +4214,11 @@ class TomoGUI(QWidget):
                 kind, w, include_cb, _default = self.phase_widgets[flag]
                 if include_cb is not None and not include_cb.isChecked():
                     include_cb.setChecked(True)
+        # tomocupy's `recon` forces phase retrieval off, so Try must use
+        # recon_steps too or the phase settings never show up in the preview.
+        self.recon_way_box.setCurrentText("recon_steps")
         self.recon_way_box_full.setCurrentText("recon_steps")
-        self.log_output.append("Enable phase params, set recon way to recon_steps for full recon")
+        self.log_output.append("Enable phase params, set recon way to recon_steps for try and full recon")
 
     def preset_laminography(self):
         enable_flags = ["--lamino-angle", 
@@ -4156,10 +4231,10 @@ class TomoGUI(QWidget):
                 kind, w, include_cb, _default = self.Geometry_widgets[flag]
                 if include_cb is not None and not include_cb.isChecked():
                     include_cb.setChecked(True)
-        #self.recon_way_box.setCurrentText("recon_steps")
+        # tomocupy's `recon` forces --lamino-angle 0, so Try needs recon_steps too.
+        self.recon_way_box.setCurrentText("recon_steps")
         self.recon_way_box_full.setCurrentText("recon_steps")
-        self.log_output.append("Enable laminography params, set recon way to recon_steps for full recon")
-        #place holder: any params need to disable?
+        self.log_output.append("Enable laminography params, set recon way to recon_steps for try and full recon")
 
     def abort_process(self):
         if not self.process:
@@ -4195,6 +4270,7 @@ class TomoGUI(QWidget):
         # dataset path tomocupy treats --out-path-name as.
         cmd = self._inject_recon_folder(cmd, proj_file=proj_file)
         cmd = self._inject_blocked_views(cmd)
+        self._warn_recon_ignored(cmd)
 
         scan_id = None
         if proj_file:
@@ -4924,17 +5000,20 @@ class TomoGUI(QWidget):
         # before we touch the H5 or launch tomocupy. Otherwise the display
         # keeps an NFS handle alive on the file we're about to overwrite.
         proj_file = explicit_file or self.highlight_scan
+        if not proj_file:
+            self.log_output.append("No file")
+            return
         self._blank_viewer()
         QApplication.processEvents()
         self._release_full_h5_for_write(proj_file)
         QApplication.processEvents()
 
         self._update_full_btn_state()
-        if proj_file:
-            self._persist_params_for_files([proj_file])
+        self._persist_params_for_files([proj_file])
         # Mark this file as running locally and grey out button only for it
         self._running_full_file = proj_file
         self._update_full_btn_state()
+        temp_full = None
         try:
             pn = os.path.splitext(os.path.basename(proj_file))[0]
             recon_way = self.recon_way_box_full.currentText()
@@ -4946,6 +5025,7 @@ class TomoGUI(QWidget):
             # One-shot VRAM guard (single-file Full, manual GPU pick).
             if not self._check_gpu_vram(int(gpu), "Local", os.path.basename(proj_file)):
                 return
+            cor_value = None
             if cor_method == "manual":
                 if explicit_cor is not None:
                     # Caller already resolved the COR (typical for AI chain).
@@ -4963,33 +5043,29 @@ class TomoGUI(QWidget):
                             '<span style="color:red;">[ERROR] Invalid Full '
                             f'COR value for {os.path.basename(proj_file)}</span>')
                         return
+            if cor_value is None:
+                cor_args = ["--rotation-axis-auto", "auto"]
+            else:
+                cor_args = ["--rotation-axis-auto", "manual",
+                            "--rotation-axis", str(cor_value)]
             if self.use_conf_box.isChecked():
                 self.log_output.append("You are using config file, only recon type, filename, rot axis from GUI")
                 config_text = self.config_editor_full.toPlainText()
                 if not config_text.strip():
-                  self.log_output.append('<span style="color:red;">No text in conf, stop</span>')
-                  return
+                    self.log_output.append('<span style="color:red;">No text in conf, stop</span>')
+                    return
                 temp_full = os.path.join(self.data_path.text(), "temp_full.conf")
                 with open(temp_full, "w") as f:
                     f.write(config_text)
                 cmd = ["tomocupy", str(recon_way),
                       "--reconstruction-type", "full",
                       "--config", temp_full,
-                      "--file-name", proj_file,
-                      "--rotation-axis", str(cor_value)]
+                      "--file-name", proj_file] + cor_args
             else:
                 self.log_output.append('You are using params from GUI')
-                if cor_method == "auto":
-                    cmd = ["tomocupy", str(recon_way),
-                          "--reconstruction-type", "full",
-                          "--file-name", proj_file,
-                          "--rotation-axis-auto", cor_method]
-                elif cor_method == "manual":
-                    cmd = ["tomocupy", str(recon_way),
-                          "--reconstruction-type", "full",
-                          "--file-name", proj_file,
-                          "--rotation-axis-auto", cor_method,
-                          "--rotation-axis", str(cor_value)]
+                cmd = ["tomocupy", str(recon_way),
+                      "--reconstruction-type", "full",
+                      "--file-name", proj_file] + cor_args
                 cmd += self._gather_params_args()
                 cmd += self._gather_rings_args()
                 cmd += self._gather_bhard_args()
@@ -4999,46 +5075,36 @@ class TomoGUI(QWidget):
                 cmd += self._gather_Performance_args()
 
             code = self.run_command_live(cmd, proj_file=proj_file, job_label="Full recon", wait=True, cuda_devices=gpu)
-            try:
-                if code == 0:
-                    info = self._resolve_full_recon(self.data_path.text(), pn)
-                    if info['kind'] and info['range'] is not None:
-                        n1, n2 = info['range']
-                        status = f"Full {n1}-{n2}"
-                    elif info['kind']:
-                      status = f"Full ({info['kind']})"
-                    else:
-                        status = "Done full"
-                    # Re-resolve the row at completion time — a refresh may
-                    # have reshuffled rows while the job was running, and we
-                    # must still land the status on THIS file, not on the
-                    # one currently highlighted.
-                    status_row = (self._find_row_by_filepath(proj_file)
-                                  if proj_file else None)
-                    if status_row is None:
-                        status_row = target_row
-                    self._update_row(row=status_row, color='green', status=status)
-                    self.log_output.append(f'<span style="color:green;">Done full recon {proj_file}</span>')
-                    return True
+            if code == 0:
+                info = self._resolve_full_recon(self.data_path.text(), pn)
+                if info['kind'] and info['range'] is not None:
+                    n1, n2 = info['range']
+                    status = f"Full {n1}-{n2}"
+                elif info['kind']:
+                    status = f"Full ({info['kind']})"
                 else:
-                  self.log_output.append(f'<span style="color:red;">Full recon {proj_file} failed</span>')
-                  return False
-            finally:
-                if self.use_conf_box.isChecked():
-                    try:
-                        if os.path.exists(temp_full):
-                            os.remove(temp_full)
-                            self.log_output.append(f"\U0001f9f9 Removed {temp_full}")
-                    except Exception as e:
-                      self.log_output.append(f'<span style="color:red;">Could not remove {temp_full}: {e}</span>')
+                    status = "Done full"
+                # Re-resolve the row at completion time — a refresh may
+                # have reshuffled rows while the job was running, and we
+                # must still land the status on THIS file, not on the
+                # one currently highlighted.
+                status_row = self._find_row_by_filepath(proj_file)
+                if status_row is None:
+                    status_row = target_row
+                self._update_row(row=status_row, color='green', status=status)
+                self.log_output.append(f'<span style="color:green;">Done full recon {proj_file}</span>')
+                return True
+            else:
+                self.log_output.append(f'<span style="color:red;">Full recon {proj_file} failed</span>')
+                return False
         finally:
-            if self.use_conf_box.isChecked():
+            if temp_full is not None:
                 try:
                     if os.path.exists(temp_full):
                         os.remove(temp_full)
                         self.log_output.append(f"\U0001f9f9 Removed {temp_full}")
-                except Exception as e:
-                  self.log_output.append(f'<span style="color:red;">Could not remove {temp_full}: {e}</span>')
+                except OSError as e:
+                    self.log_output.append(f'<span style="color:red;">Could not remove {temp_full}: {e}</span>')
             self._running_full_file = None
             self._update_full_btn_state()
 		    
@@ -5082,6 +5148,7 @@ class TomoGUI(QWidget):
         # per-dataset flags are injected here.
         cmd = self._inject_recon_folder(cmd, proj_file=self._cmd_value(cmd, "--file-name"))
         cmd = self._inject_blocked_views(cmd)
+        self._warn_recon_ignored(cmd)
         if machine == "Local":
             return cmd
 
@@ -5389,6 +5456,14 @@ class TomoGUI(QWidget):
                 f"{os.path.basename(self.full_files[0])}, last "
                 f"{os.path.basename(self.full_files[-1])}"
             )
+        elif info['kind'] == 'zarr':
+            self._blank_viewer()
+            self.log_output.append(
+              f'<span style="color:orange;">View Full: {info["h5_path"]} is a '
+              f'zarr store (--save-format zarr), which this viewer cannot '
+              f'display. Use h5 or tiff to view reconstructions here.</span>'
+            )
+            return
         else:
             self._blank_viewer()
             base = os.path.join(self._recon_folder(data_folder), f"{proj_name}_rec")
@@ -6166,12 +6241,15 @@ class TomoGUI(QWidget):
         return name if name in ("2-bm", "7-bm", "32-id") else "32-id"
 
     def _tomolog_save_format(self):
-        """Collapse the Data tab's --save-format value (h5nolinks | h5 |
-        h5sino | tiff) into tomolog's {tiff, h5} enum so tomolog reads the
-        right recon files. Without this tomolog defaults to tiff and can't
-        find h5-mode reconstructions."""
+        """Collapse the Data tab's --save-format value (h5 | h5links |
+        h5sino | tiff | zarr) into tomolog's {tiff, h5} enum so tomolog reads
+        the right recon files. Without this tomolog defaults to tiff and
+        can't find h5-mode reconstructions. An unticked row means tomocupy
+        used its own default, which is h5."""
         try:
-            _kind, w, _cb, _default = self.param_widgets['--save-format']
+            _kind, w, cb, _default = self.data_widgets['--save-format']
+            if cb is not None and not cb.isChecked():
+                return 'h5'
             val = w.currentText() if hasattr(w, 'currentText') else str(w.text())
         except (AttributeError, KeyError, TypeError):
             val = 'h5'
@@ -7219,6 +7297,54 @@ class TomoGUI(QWidget):
                 return cmd[i + 1]
         return None
 
+    def _warn_recon_ignored(self, cmd):
+        """Warn when ``tomocupy recon`` is given settings it discards.
+
+        tomocupy parses with parse_known_args and `recon` forces
+        --retrieve-phase-method none, --rotate-proj-angle 0 and
+        --lamino-angle 0, so these settings silently do nothing unless the
+        command uses recon_steps. Rate-limited so a batch doesn't repeat it
+        for every file."""
+        if not cmd or self._cmd_exe(cmd) != "tomocupy":
+            return
+        try:
+            i = next(k for k, t in enumerate(cmd)
+                     if os.path.basename(str(t)) == "tomocupy")
+            sub = str(cmd[i + 1])
+        except (StopIteration, IndexError):
+            return
+        if sub != "recon":
+            return
+
+        def _num(flag):
+            v = self._cmd_value(cmd, flag)
+            try:
+                return float(v) if v is not None else 0.0
+            except ValueError:
+                return 0.0
+
+        ignored = []
+        method = self._cmd_value(cmd, "--retrieve-phase-method")
+        if method and method != "none":
+            ignored.append(f"--retrieve-phase-method {method}")
+        if _num("--lamino-angle") != 0:
+            ignored.append("--lamino-angle")
+        if _num("--rotate-proj-angle") != 0:
+            ignored.append("--rotate-proj-angle")
+        if self._cmd_value(cmd, "--pre-processing") == "False":
+            ignored.append("--pre-processing False")
+        if not ignored:
+            return
+        msg = ", ".join(ignored)
+        now = time.monotonic()
+        last = getattr(self, "_recon_ignored_last", (None, 0.0))
+        if last[0] == msg and now - last[1] < 120:
+            return
+        self._recon_ignored_last = (msg, now)
+        self.log_output.append(
+            f'<span style="color:orange;">⚠ tomocupy recon ignores {msg}; '
+            f'switch the recon way to recon_steps for these to take effect.</span>')
+
     def _inject_blocked_views(self, cmd):
         """Give the command its dataset's detected --blocked-views. If the
         Geometry field is ticked with an auto-filled value (the highlighted
@@ -7239,9 +7365,10 @@ class TomoGUI(QWidget):
         """Estimate camera rotation angle of the highlighted file.
         Runs Try + AI-infer at nsino=0.1 and nsino=0.9 and computes
 
-            angle_deg = np.degrees(atan((COR1 - COR2) / 2) / verticalImageSize)
+            angle_deg = np.degrees(atan((COR1 - COR2) / ((0.9 - 0.1) * H)))
 
-        where verticalImageSize is the number of rows in /exchange/data.
+        where H is the number of rows in /exchange/data: the two CORs come
+        from rows 0.1*H and 0.9*H, so they are 0.8*H apart.
         """
         import math
         import shutil
@@ -7355,18 +7482,20 @@ class TomoGUI(QWidget):
                     f"center_of_rotation.txt")
             return ai_cor
 
+        nsino_top, nsino_bottom = 0.1, 0.9
         try:
-            cor1 = _try_and_infer(0.1)
-            cor2 = _try_and_infer(0.9)
+            cor1 = _try_and_infer(nsino_top)
+            cor2 = _try_and_infer(nsino_bottom)
         except Exception as e:
             self.log_output.append(
                 f'<span style="color:red;">CamRot failed: {e}</span>'
             )
             return
 
-        # Camera tilt from COR shift over the image height:
-        #   tan(angle) = (COR_top - COR_bottom) / verticalImageSize
-        angle_deg = float(np.degrees(math.atan((cor1 - cor2) / vertical)))
+        # Camera tilt from the COR shift over the rows between the samples:
+        #   tan(angle) = (COR_top - COR_bottom) / row_separation
+        row_sep = (nsino_bottom - nsino_top) * vertical
+        angle_deg = float(np.degrees(math.atan((cor1 - cor2) / row_sep)))
 
         msg_short = (
             f"COR @ nsino=0.1 (top):    {cor1:.2f}\n"
