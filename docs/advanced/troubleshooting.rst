@@ -35,41 +35,65 @@ Reconstruction
 --------------
 
 Try works, Full OOMs
-   Decrease *nsino-per-chunk* on the Recon tab, or increase *binning*.
+   Decrease ``--nsino-per-chunk`` on the Performance tab, or increase
+   ``--binning`` on the Reconstruction tab.
 
 "Invalid COR" in batch mode
    The row's COR is empty and the top-bar fallback is also empty /
    invalid. Fix the row, set the top-bar, or use Fix COR Outliers to
    fill missing CORs from the series mean.
 
-Mass invalid CORs after AI Reco
+No COR after AI Reco
    Check:
 
-   - AI model path is valid on the reconstruction host
-   - ``nvidia-smi`` shows GPU activity during Phase B
-   - log lines start with ``[infer-worker]``
+   - both model paths on the AI COR tab exist on the reconstruction host
+     (a FULL search needs FINE **and** FULL; they are different files)
+   - the ``[cmd/<file>]`` / ``start:`` line in the log contains
+     ``--rotation-axis-method ai``
+   - TomoCuPy's output in the launching terminal or in
+     ``~/logs/tomocupy*.log``
 
    If ``center_of_rotation.txt`` exists but the GUI isn't picking it
    up, verify read permissions on the ``try_center/`` folder.
 
+Settings have no effect
+   TomoCuPy ignores flags the subcommand does not use, without an error.
+   ``recon`` drops phase retrieval, ``--rotate-proj-angle``, laminography
+   and ``--pre-processing`` — switch the recon way to ``recon_steps`` (the
+   log warns when this happens). Also check that the row's include
+   checkbox is ticked: unticked rows are not sent.
+
 AI Reco
 -------
 
-Only one GPU in use during Phase B
-   - *Number of GPUs* in Advanced Config must be > 1
+FULL AI search takes many minutes
+   Look at the per-stage timestamps in ``~/logs/tomocupy*.log``
+   (``Level 1``, ``Level 2``, fine stage). Common causes:
+
+   - ``recon_steps``: every stage reads and preprocesses the whole
+     dataset. Use ``recon`` unless you need phase retrieval; under
+     ``recon_steps`` TomoGUI already adds
+     ``--bin-infer-cache-preprocessed`` so this happens once.
+   - Several jobs at once: each ``recon_steps`` job holds the dataset in
+     RAM as float32 (about twice its size on disk). Overlapping jobs on a
+     large dataset can slow each other down by 10× or more. Run fewer at a
+     time.
+   - Model inference itself takes about 1 s per level-1 bin and 0.1 s per
+     fine candidate on a Quadro RTX 8000, i.e. about 30 s per search.
+
+Only one GPU in use during batch
+   - **GPUs** in the Batch controls must be > 1
    - all GPUs must be visible to ``nvidia-smi``
    - ``CUDA_VISIBLE_DEVICES`` must not be pre-set in the parent shell
 
-Inference worker stuck (0 % GPU, no progress)
-   The worker is hung before inference starts — usually on an NFS
-   read or a CUDA init. Kill it with ``kill <pid>``; the queue
-   continues on the other GPUs. If it happens repeatedly, grab a
-   ``py-spy dump --pid <pid>`` stack trace before killing.
+Job skipped with "only N MiB free"
+   The GPU had less free memory than **min VRAM** in the Batch controls.
+   Wait for other jobs, pick another GPU, or lower the threshold (``0``
+   disables the check).
 
-Worker prints ``FAIL <file>``
-   Look at the traceback immediately above the FAIL line. Common
-   causes: wrong model path, torch / CUDA version mismatch, missing
-   try_center TIFFs for that file.
+AI search crashes in the coarse stage
+   The FINE checkpoint was given as the FULL model, or vice versa. They
+   have different architectures; see ``src/tomogui/AImodels/README.txt``.
 
 TomoLog
 -------
@@ -79,5 +103,5 @@ Flat or saturated PDFs
    auto-contrast per file.
 
 Phase D upload skipped
-   Tick the **→ TomoLog** checkbox next to *Batch AI Reco* before
+   Tick the **TomoLog** phase checkbox next to *Batch AI Reco* before
    starting. Files whose Full failed are skipped automatically.

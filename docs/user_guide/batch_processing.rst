@@ -12,7 +12,7 @@ The Batch tab lets you:
 
 - process dozens to thousands of datasets with one click
 - run reconstruction on local or remote GPUs
-- run **Batch AI Reco** (try → inference → full, optional TomoLog upload)
+- run **Batch AI Reco** (try + AI COR → full, optional TomoLog upload)
   driven by a shared GPU queue
 - detect outliers AND fill missing CORs with **Fix COR Outliers**
 - auto-skip undersized files within a series
@@ -119,11 +119,12 @@ delete anything on disk.
 Remote / multi-GPU
 ------------------
 
-The Advanced Config tab sets the remote host and the **Number of GPUs**.
-*Batch Try*, *Batch Full*, and every phase of *Batch AI Reco* all use
-the same shared queue: one reconstruction / inference process per GPU
-slot at a time, pinned via ``CUDA_VISIBLE_DEVICES``, next file
-dispatched the moment a slot frees up.
+The Batch controls on the Main tab set the machine (local or a remote
+host defined with ⚙), the number of **GPUs** and the minimum free VRAM.
+*Batch Try*, *Batch Full*, and Phases A–C of *Batch AI Reco* all use the
+same shared queue: one TomoCuPy process per GPU slot at a time, pinned
+via ``CUDA_VISIBLE_DEVICES``, next file dispatched the moment a slot
+frees up.
 
 See :doc:`../advanced/gpu_management` and :doc:`../advanced/ssh_setup`
 for configuration details.

@@ -17,9 +17,10 @@ A COR can come from four places:
    the COR method dropdown).
 3. **Try + View Try** — the user scrubs the try-grid slider and picks
    the best slice; the associated COR is copied back.
-4. **AI Reco** — DINOv2 inference writes
+4. **AI Reco** — TomoCuPy's AI search writes
    ``center_of_rotation.txt`` inside the try_center folder; TomoGUI
-   reads it and populates the per-file COR.
+   reads it (mean of the tied candidates) and populates the per-file
+   COR.
 
 Resolution order (batch)
 ------------------------
@@ -39,15 +40,12 @@ the top-bar is set (typical for homogeneous batches).
 Storage
 -------
 
-Per-file CORs are written to the per-dataset parameter JSON sidecar
-(next to the HDF5 file). AI Reco additionally writes
-``center_of_rotation.txt`` inside the dataset's ``try_center/`` folder
-so the value survives across TomoGUI sessions even if the sidecar is
-deleted.
-
-Some beamlines also keep a global COR summary JSON (e.g.
-``rot_cen.json``) that TomoGUI can read/write; this is handy for shared
-access across users.
+Per-file CORs are stored in ``rot_cen.json`` in the data folder
+(``{full_path: cor}``), which TomoGUI loads when the folder is opened and
+updates whenever a COR changes. ``tomogui-cli cor get / set / list``
+reads and writes the same file. AI Reco also leaves
+``center_of_rotation.txt`` inside the dataset's ``try_center/`` folder.
+*Save COR to CSV* / *Load COR from CSV* export and import the table.
 
 Fix COR Outliers
 ----------------

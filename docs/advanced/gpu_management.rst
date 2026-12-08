@@ -1,71 +1,80 @@
 GPU Management
 ==============
 
-TomoGUI uses one or more GPUs for TomoCuPy reconstruction and for AI
-Reco inference.
+TomoGUI runs every reconstruction and AI COR search as a TomoCuPy
+subprocess pinned to a GPU with ``CUDA_VISIBLE_DEVICES``.
 
 Single-file mode
 ----------------
 
-On the Main tab, the **GPU** dropdown picks one CUDA device index.
-TomoCuPy and AI Reco are invoked with ``CUDA_VISIBLE_DEVICES=<index>``.
+The Try and Full rows on the Main tab each have a **GPU** box with the
+CUDA device index. Try and AI Reco use the Try GPU; Full uses the Full
+GPU. CamRot does not set ``CUDA_VISIBLE_DEVICES`` and runs on whatever
+GPU TomoCuPy picks by default.
 
 Batch mode (unified queue)
 --------------------------
 
-The *Number of GPUs* field on the Advanced Config tab controls
-parallelism for every batch operation — *Batch Try*, *Batch Full*, and
-each phase of *Batch AI Reco*. All three share the same dispatcher
-(``_run_batch_with_queue``):
+The Batch controls on the Main tab set how batch jobs are dispatched:
 
-- *N* GPU slots are available.
-- When a slot is free and the queue is non-empty, a subprocess is
-  spawned for one file, with ``CUDA_VISIBLE_DEVICES`` pinned to that
-  slot's GPU.
-- When the subprocess exits, the slot is returned to the pool and the
-  next file dispatches immediately.
+**Machine**
+   ``Local`` or a remote host defined with the ⚙ button (see
+   :doc:`ssh_setup`).
 
-This means a single stuck file only blocks one GPU slot, not a whole
-chunk of files; the other GPUs keep draining the queue.
+**GPUs**
+   Number of GPU slots on that machine (GPU indices ``0 … N-1``).
+   *Batch Try*, *Batch Full* and Phases A–C of *Batch AI Reco* all share
+   one dispatcher (``_run_batch_with_queue``):
 
-.. figure:: /_static/screenshots/advanced_config_tab.png
-   :alt: Advanced Config tab
-   :align: center
+   - when a slot is free and the queue is non-empty, one TomoCuPy job is
+     started for the next file, pinned to that slot's GPU;
+   - when it exits, the slot returns to the pool and the next file starts.
 
-Per-phase subprocesses
-~~~~~~~~~~~~~~~~~~~~~~
+   A stuck file only blocks its own slot.
 
-- **Try / Full** — ``tomocupy <recon|recon_steps> --file-name <file>
-  --rotation-axis <cor> …``
-- **Inference** — ``python -m tomogui._infer_worker <folder>
-  <model_path> <one_file>``
+**min VRAM**
+   Free GPU memory (MiB, default 8000) required before a job is started.
+   TomoGUI checks once with ``nvidia-smi`` right before launch and skips
+   the job, with a log message, if the GPU has less free. ``0`` disables
+   the check; if ``nvidia-smi`` cannot be queried, the job runs.
 
-Both are launched as ``QProcess`` objects, with stdout streamed to the
-log and parsed (for inference, ``[infer-worker] OK <path> => <cor>``
-updates the row's COR cell live).
+**Terminal**
+   For remote machines, open each job in its own ``xterm``.
+
+**Show Queue** opens a window listing queued and running jobs.
+
+Subprocesses
+~~~~~~~~~~~~
+
+Every job is a single TomoCuPy call:
+
+- **Try / Full** — ``tomocupy <recon|recon_steps> --reconstruction-type
+  try|full --file-name <file> --rotation-axis <cor> …``
+- **AI COR** — the same try command plus ``--rotation-axis-method ai``
+  and the AI COR tab flags; the result is read from
+  ``try_center/<dataset>/center_of_rotation.txt``.
+
+Each command is logged as ``[cmd/<file>] …`` before it starts, and
+TomoCuPy's output is mirrored to the terminal that launched TomoGUI.
+
+Memory and concurrency
+----------------------
+
+Each ``recon_steps`` job (including every stage of an AI search on
+``recon_steps``) holds the whole dataset in host RAM as float32 — about
+twice its size on disk. Several such jobs at once can exhaust RAM and
+slow every job on the machine by an order of magnitude. On large
+datasets, keep **GPUs** at the number of jobs the machine can hold in
+memory, and prefer ``recon`` for Try / AI Reco (see
+:doc:`/user_guide/ai_reco`).
 
 Monitoring
 ----------
 
-During a run you will see:
-
-- the progress bar advancing as files complete
-- per-row status updates (``Queued`` → ``Running on GPU N`` →
-  ``Inferred`` / ``Done`` / ``Failed`` / ``Uploaded``)
-- streaming log lines such as
-  ``[infer-worker] OK /data/.../sample_0042.h5 => 1024.3``
-
-Use ``nvidia-smi`` on the reconstruction host to confirm all requested
+Use ``nvidia-smi`` on the reconstruction host to confirm the requested
 GPUs are busy. If only one GPU shows activity, check:
 
-- Advanced Config *Number of GPUs* is > 1
+- **GPUs** in the Batch controls is > 1
 - ``nvidia-smi`` lists every GPU (driver issue otherwise)
-- no ``CUDA_VISIBLE_DEVICES`` is set in the parent shell before
-  launching TomoGUI — it caps what child processes can see.
-
-Remote GPUs
------------
-
-When *Remote host* is set in Advanced Config, the batch queue SSHes to
-the remote host and runs subprocesses there. The GPU count refers to
-GPUs on the **remote** host. See :doc:`ssh_setup`.
+- no ``CUDA_VISIBLE_DEVICES`` is set in the shell that launched
+  TomoGUI — it caps what child processes can see.

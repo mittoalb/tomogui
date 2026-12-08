@@ -70,17 +70,19 @@ Main Layout
 The window is divided into two main panels:
 
 **Left Panel** — controls and parameter tabs:
-   - **Main** — Try / Full / AI Reco / TomoLog buttons and common parameters
-   - **Reconstruction** — algorithm, nsino-per-chunk, binning, etc.
+   - **Main** — Try / Full / AI Reco / TomoLog buttons, batch controls
+     and the file table
+   - **Reconstruction** — algorithm, filter, binning, Try grid, COR method
    - **Hardening** — beam hardening correction
-   - **Phase** — phase retrieval parameters
+   - **Phase** — phase retrieval parameters (``recon_steps`` only)
    - **Rings** — ring artifact removal
-   - **Geometry** — geometric corrections
-   - **Data** — data preprocessing
-   - **Performance** — performance tuning
-   - **Advanced Config** — full configuration file editing
-   - **Batch** — multi-file batch processing (see :doc:`batch_processing`)
-   - **HDF5 Viewer** — inspect projections and metadata
+   - **Geometry** — blocked views, projection rotation, laminography
+   - **Data** — flat / dark files, save format
+   - **Performance** — ranges, chunk sizes, threads
+   - **AI COR** — AI search models and settings
+   - **Advanced Config** — TomoCuPy config-file editing
+   - **Batch Processing** — multi-file batch processing (see
+     :doc:`batch_processing`)
 
 **Right Panel** — visualisation:
    - matplotlib image display with toolbar
@@ -97,7 +99,10 @@ The log area shows:
    - success / failure messages
    - processing progress
    - error information
-   - per-file streaming during Batch AI Phase B
+   - every TomoCuPy command line before it runs
+
+The **Claude** tab next to the log is an assistant that can explain
+parameters, run test reconstructions and set values on the tabs.
 
 Status indicators use coloured text: green ✓ for success, red ✗ for
 failure, amber for warnings.
@@ -108,5 +113,6 @@ Next Steps
 - :doc:`interface_overview` — tour of the full UI
 - :doc:`reconstruction` — reconstruction parameters in depth
 - :doc:`ai_reco` — automatic COR discovery with DINOv2
+- :doc:`cli` — headless reconstructions with ``tomogui-cli``
 - :doc:`batch_processing` — hundreds of datasets with multi-GPU execution
 - :doc:`themes` — Light / Dark themes

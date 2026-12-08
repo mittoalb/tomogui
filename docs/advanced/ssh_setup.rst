@@ -14,42 +14,43 @@ On the remote host:
 
 - passwordless SSH login from the TomoGUI host (``ssh <host>`` must
   return a shell without prompting)
-- ``tomocupy`` on ``$PATH`` in a non-interactive shell
-- for AI Reco: ``python -m tomogui._infer_worker`` available (i.e.
-  TomoGUI installed in the remote's active Python env) and a model
-  checkpoint reachable at an absolute path
+- a conda env with ``tomocupy`` (and PyTorch, for AI Reco)
+- for AI Reco: the FINE / FULL model checkpoints reachable at the same
+  absolute paths as on the AI COR tab
 - access to the same data folder as the TomoGUI host (typically via
   NFS) so ``--file-name /data/...`` resolves to the same file
 
 A quick sanity check from the TomoGUI host::
 
-   ssh <host> 'which tomocupy && python -c "import tomogui; print(tomogui.__file__)"'
+   ssh <host> 'bash -l -c "source ~/.bashrc && conda activate <env> && which tomocupy"'
 
-If either command fails, TomoGUI batch jobs will not work on that
-host.
+If this fails, TomoGUI batch jobs will not work on that host.
 
 Configuring TomoGUI
 -------------------
 
-Open the **Advanced Config** tab.
+Click the **⚙** button next to the *Machine* box in the Batch controls.
+For each machine set:
 
-- **Remote host** — ``user@host`` or a ``~/.ssh/config`` alias. Leave
-  blank for local execution.
-- **Number of GPUs** — how many GPUs on the remote host to use.
-- **AI model path** — absolute path **on the remote host** to the
-  ``.pth`` checkpoint used by AI Reco.
+- **User** and **Host** — the SSH target (``user@host``)
+- **Env** — the conda env to activate on the host (default
+  ``tomoguiAI``)
 
-.. figure:: /_static/screenshots/advanced_config_tab.png
-   :alt: Advanced Config tab
-   :align: center
+Then pick the machine in the *Machine* box and set **GPUs** to the number
+of GPUs to use on it. Each job runs as::
+
+   ssh -t user@host "bash -l -c 'source ~/.bashrc && conda activate <env> && tomocupy …'"
+
+Tick **Terminal** to open each remote job in its own ``xterm``.
 
 Non-interactive shell env
 -------------------------
 
-SSH command execution uses a non-interactive shell, which on many
-systems skips most of ``~/.bashrc``. If ``tomocupy`` or
-``_infer_worker`` are only on ``$PATH`` inside an activated conda env,
-make sure the activation runs in non-interactive shells too.
+TomoGUI sources ``~/.bashrc`` and activates the configured env itself,
+so ``conda`` must be initialised in the remote ``~/.bashrc`` (``conda
+init bash``). If ``tomocupy`` is still not found, make sure nothing in
+``~/.bashrc`` returns early for non-interactive shells before the conda
+block.
 
 Minimal fix in ``~/.bashrc`` on the remote host::
 

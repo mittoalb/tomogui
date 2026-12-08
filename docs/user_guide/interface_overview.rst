@@ -27,18 +27,18 @@ Main Window Layout
    │                  │  Colormap, Contrast, Auto-5/95 %    │
    │  Tabs            │  Slice / COR slider                 │
    │   • Main         │  TomoLog panel                      │
-   │   • Recon        │                                      │
+   │   • Reconstruct. │                                      │
    │   • Hardening    │                                      │
    │   • Phase        │                                      │
    │   • Rings        │                                      │
    │   • Geometry     │                                      │
    │   • Data         │                                      │
    │   • Performance  │                                      │
+   │   • AI COR       │                                      │
    │   • Advanced Cfg │                                      │
-   │   • Batch        │                                      │
-   │   • HDF5 Viewer  │                                      │
+   │   • Batch Proc.  │                                      │
    │                  │                                      │
-   │  Log Output      │                                      │
+   │  Log | Claude    │                                      │
    │                  │                                      │
    └──────────────────┴──────────────────────────────────────┘
 
@@ -56,8 +56,10 @@ The tab bar switches between:
   Outliers and Delete Selected)
 - **Reconstruction / Hardening / Phase / Rings / Geometry / Data /
   Performance** — per-category TomoCuPy parameter tabs
-- **Advanced Config** — remote host, GPU count, AI model path, extra
-  flags
+- **AI COR** — model paths and AI search settings
+- **Advanced Config** — run from a TomoCuPy config file instead of the
+  tabs
+- **Batch Processing** — the batch file table
 
 Left Panel
 ----------
@@ -104,19 +106,22 @@ Single-file workflow:
 Reconstruction Parameters Tabs
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Per-category tabs below the Main tab expose every TomoCuPy flag:
+Per-category tabs expose the TomoCuPy flags. Each row has an include
+checkbox; unticked rows are not sent.
 
-- **Recon** — algorithm (``FBP``, ``gridrec``, ``LPREC``), binning,
-  nsino-per-chunk, start / end slice, etc.
+- **Reconstruction** — algorithm (``fourierrec`` / ``linerec``), filter,
+  binning, Try grid, classical COR method, dezinger
 - **Hardening** — beam hardening correction
-- **Phase** — phase retrieval (alpha, energy, distance, …)
-- **Rings** — ring removal (*sigma*, *level*, algorithm)
-- **Geometry** — rotation axis geometry
-- **Data** — projection range, flat/dark correction
-- **Performance** — nthreads, blocked_views, etc.
+- **Phase** — phase retrieval (``recon_steps`` only)
+- **Rings** — stripe removal (``fw``, ``ti``, ``vo-all``)
+- **Geometry** — blocked views, projection rotation, laminography
+- **Data** — flat / dark files, save format, logging
+- **Performance** — row / column / projection ranges, chunk sizes, threads
+- **AI COR** — model paths and AI search settings
 
-Settings are stored **per dataset** in a JSON sidecar so reloading a file
-restores its last-used parameters.
+Settings are stored **per dataset** in ``recon_params.json`` in the data
+folder, so reloading a file restores its last-used parameters. See
+:doc:`/features/reconstruction_params`.
 
 Advanced Config Tab
 ^^^^^^^^^^^^^^^^^^^
@@ -125,15 +130,10 @@ Advanced Config Tab
    :alt: Advanced Config tab
    :align: center
 
-Cross-cutting configuration:
-
-- **Remote host** — SSH user@host for running reconstruction on a remote
-  GPU node
-- **Number of GPUs** — parallelism for every batch phase (one file per
-  GPU slot, next dispatched on slot free)
-- **AI model path** — absolute path to the ``.pth`` checkpoint
-- **Extra flags** — free-form extra command-line flags appended to
-  ``tomocupy`` invocations
+Try / Full TomoCuPy config-file editors and the *Enable config* switch
+(see :doc:`/features/advanced_config`). The batch machine, GPU count and
+min VRAM are in the Batch controls on the Main tab; AI model paths are on
+the AI COR tab.
 
 Batch table (on the Main tab)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -145,8 +145,8 @@ See :doc:`batch_processing` for the full batch workflow. Key controls:
    :align: center
 
 - file table with per-row checkbox, COR, status, and series tint
-- **Batch Try**, **Batch Full**, **Batch AI Reco**, **→ TomoLog**
-  (optional Phase D upload)
+- **Batch Try**, **Batch Full**, **Batch AI Reco** with phase checkboxes
+  (Try / Infer / Full / TomoLog)
 - **Fix COR Outliers** (also fills missing CORs from series mean),
   with *Max COR delta* (default 50 px)
 - **Delete Selected** (with confirmation)
@@ -159,7 +159,7 @@ HDF5 Viewer
    :alt: HDF5 Viewer
    :align: center
 
-Right-click a row → *View Data* to open the HDF5 viewer on that file —
+Click *View Data* in a row to open the HDF5 viewer on that file —
 browse the group tree, scrub through projections, check metadata.
 
 Right Panel
@@ -188,6 +188,17 @@ Structured log with colour-coded statuses:
 - ⚠ warning (amber)
 - 🚀 job start
 
-During Batch AI Phase B, per-file lines like
-``[infer-worker] OK /data/.../sample_007.h5 => 1024.3`` stream live and
-the corresponding COR cell updates in real time.
+Every TomoCuPy command is logged before it starts (``🚀 [job] start: …``
+or ``[cmd/<file>] …`` for batch jobs), so you can check exactly which
+flags were sent. TomoCuPy's own output goes to the terminal that launched
+TomoGUI.
+
+Claude tab
+~~~~~~~~~~
+
+Next to the log, the **Claude** tab runs Claude Code with a snapshot of
+the GUI state (folders, highlighted dataset, current Try command, recent
+log). It can inspect data and run test reconstructions in a scratch
+folder, and hands parameter changes back to the GUI, which applies them
+to the tabs and logs each change. The **Ask recon** button opens a
+separate chat window for questions about parameters.

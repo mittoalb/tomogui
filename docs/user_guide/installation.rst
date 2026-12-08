@@ -110,18 +110,19 @@ Verify::
 AI model checkpoints
 ~~~~~~~~~~~~~~~~~~~~
 
-The AI center-of-rotation search uses a bundled copy of ``tomocor_infer``
-in ``src/tomogui/_tomocor_infer/`` so you do **not** need to install
-``tomocor`` separately. You *do* need the model weights:
+The AI center-of-rotation search runs inside TomoCuPy (``tomocupy.ai``,
+which needs PyTorch in the same env), so nothing extra is installed for
+it. You *do* need the model weights:
 
 - **FINE** (``--infer-model-path``): default
   ``<env>/site-packages/tomogui/AImodels/fine_v2.pt``
 - **FULL** (``--bin-infer-model-path``): default
   ``/home/beams/TANGS/conda/tomocor_models/.../checkpoints/epoch_26.pt``
 
-Both can be overridden per-run via the Browse button in the AI tab. See
-``src/tomogui/AImodels/README.txt`` for current defaults and architecture
-notes.
+Both can be overridden per-run via the Browse button on the AI COR tab.
+The two checkpoints have different architectures and are not
+interchangeable. See ``src/tomogui/AImodels/README.txt`` for current
+defaults and architecture notes.
 
 Installation Methods
 --------------------
@@ -231,7 +232,7 @@ Verify::
 AI Reco model not found
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-In the AI tab, set *--infer-model-path* / *--bin-infer-model-path* to an
-absolute path reachable **from the host that will run the recon** (SSH
+On the AI COR tab, set *--infer-model-path* / *--bin-infer-model-path* to
+an absolute path reachable **from the host that will run the recon** (SSH
 targets, batch workers). The GUI defaults assume the beamline's canonical
-checkpoint tree.
+checkpoint tree. A FULL search needs both paths.

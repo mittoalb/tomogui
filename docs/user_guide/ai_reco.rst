@@ -1,121 +1,172 @@
 AI Reconstruction
 =================
 
-TomoGUI ships a DINOv2-based automatic center-of-rotation (COR) finder,
-available both as a single-file action on the Main tab and as a batch
-pipeline on the Batch tab. The same inference code
-(``tomogui._tomocor_infer``) is used in both cases; the batch variant
-parallelises across GPUs.
+TomoGUI finds the center of rotation (COR) automatically with a
+DINOv2-based classifier. The model runs **inside TomoCuPy** (enabled with
+``--rotation-axis-method ai``): one ``tomocupy … --reconstruction-type try``
+call reconstructs the candidate slices, scores them, and writes the chosen
+COR. TomoGUI builds that command, reads the result and launches the Full
+reconstruction.
+
+AI Reco is available as a single-file action (**AI Reco** on the Main tab)
+and as a batch pipeline (**Batch AI Reco**). Settings live on the
+**AI COR** tab.
 
 How it works
 ------------
 
-1. A Try reconstruction produces a grid of slices at different candidate
-   COR values, saved to
-   ``<data_folder>_rec/try_center/<dataset>/center*.tiff``.
-2. The AI Reco inference step loads those TIFFs, runs the DINOv2-based
-   model, and writes the chosen COR to
-   ``<data_folder>_rec/try_center/<dataset>/center_of_rotation.txt``.
-3. TomoGUI reads ``center_of_rotation.txt`` and updates the per-file COR
-   in the GUI / Batch table. You can then run Full reconstruction with
-   the chosen COR.
+1. TomoGUI runs ``tomocupy <recon|recon_steps> --reconstruction-type try
+   --rotation-axis-auto auto --rotation-axis-method ai …`` with every
+   setting from the parameter tabs. The starting COR (the row's COR, else
+   the top-bar COR) is passed as ``--rotation-axis`` and centres the
+   search.
+2. TomoCuPy reconstructs the candidate slices, runs the model on them and
+   appends the best-scoring centre(s) to
+   ``<recon folder>/try_center/<dataset>/center_of_rotation.txt``.
+   When several candidates tie for the top score it writes one line per
+   candidate; TomoGUI uses their mean, as TomoCuPy does.
+3. TomoGUI stores the COR in the table and ``rot_cen.json`` and starts the
+   Full reconstruction with it.
+
+Search methods
+--------------
+
+The ``--ai-search-method`` selector at the top of the AI COR tab picks one
+of two searches. Each needs its own checkpoint — the two models have
+different architectures and are **not interchangeable**.
+
+**fine**
+   One stage: reconstruct candidates around the seed (``--center-search-width``
+   / ``--center-search-step`` on the Reconstruction tab) and score each
+   with the FINE model (``--infer-model-path``). Fast; needs a seed within
+   the search width of the true COR.
+
+**full** (default)
+   Hierarchical search over the whole detector, then a fine refinement:
+
+   - *Level 1* — 20 bins, each 5 % of the projection width, scored with
+     the FULL model (``--bin-infer-model-path``).
+   - *Level 2* — 4 bins of 1.25 % around the best level-1 bin.
+   - *Fine stage* — the FINE model at ``--center-search-step`` inside the
+     winning bin.
+
+   The GUI always sends ``--use-relative-bin-size`` with
+   ``--bin-infer-bin-sizes 0.05,0.0125`` and ``--bin-infer-bin-counts 20,4``,
+   so bin sizes are fractions of the width. Both lists must have the same
+   length and every count must be even. Needs **both** model paths.
+
+AI COR tab
+----------
+
+The tab has two columns, one per model:
+
+- **FINE (``--infer-*``)** — model path, ``--infer-binning``,
+  downsample factor, number and size of windows, seed, input data type,
+  intermediate-data and batch options.
+- **FULL (``--bin-infer-*``)** — model path, relative bin sizes, bin
+  sizes and counts, ``--bin-infer-binning``, number of frames, aggregator
+  depth and heads, windows, ``--bin-infer-cache-preprocessed``, and the
+  same input / output options.
+
+Model paths are always sent; the other rows are opt-in via their
+checkbox. Default checkpoints are listed in
+``src/tomogui/AImodels/README.txt``.
+
+.. note::
+
+   During the AI search TomoCuPy replaces ``--binning`` with
+   ``--infer-binning`` / ``--bin-infer-binning`` (both default 0, full
+   resolution). The Reconstruction tab's ``--binning`` does not speed up
+   the search; set these instead.
+
+``recon`` vs ``recon_steps``
+----------------------------
+
+The Try *recon way* box decides how each search stage reconstructs its
+candidates, and it matters a lot for speed:
+
+- ``recon`` reads only the rows around the try slice. A FULL search takes
+  well under a minute per file on a free GPU.
+- ``recon_steps`` reads and preprocesses the **whole** dataset before every
+  stage (needed for phase retrieval). On a 28 GB scan that is about a
+  minute per stage. TomoGUI therefore adds ``--bin-infer-cache-preprocessed``
+  automatically to FULL searches under ``recon_steps``, so the data is
+  processed once in level 1 and reused for level 2 and the fine stage.
+
+Use ``recon`` unless you need phase retrieval, laminography or projection
+rotation (see :doc:`reconstruction`). Avoid running several AI searches
+on large datasets at the same time: each ``recon_steps`` job holds the
+full dataset in RAM (about 2× its size on disk, as float32).
 
 Single-file AI Reco
 -------------------
 
 On the Main tab:
 
-1. Load a dataset and run **Try** (or use an already-computed try_center).
-2. Click **AI Reco**.
-3. The chosen COR is written back to the COR input when inference
-   completes.
+1. Select a dataset and, ideally, type a seed COR in the row or the
+   top-bar COR field (otherwise TomoCuPy starts from its default).
+2. Check the model paths on the AI COR tab.
+3. Click **AI Reco**. The COR is written to the row when the search
+   finishes, and Full starts automatically with it.
 
 Batch AI Reco
 -------------
 
-The Batch tab's **AI Reco** button runs the pipeline across every
-checked row. All four phases share the same GPU queue
-(``_run_batch_with_queue``), so each GPU processes one file at a time
-and the next file is dispatched the moment a slot frees up.
+**Batch AI Reco** runs on every checked row. Four checkboxes next to the
+button select the phases:
 
-Four checkboxes next to the *Batch AI Reco* button select which phases
-actually run:
+- **Try** — Phase A, plain try reconstructions. Skipped automatically
+  when **Infer** is on, because Phase B already includes the try.
+- **Infer** — Phase B, try + AI COR in one TomoCuPy call per file.
+- **Full** — Phase C, full reconstruction for every file that has a COR.
+- **TomoLog** — Phase D (default off), upload each successful Full.
 
-- **Try** (default on) — Phase A
-- **Infer** (default on) — Phase B
-- **Full** (default on) — Phase C
-- **TomoLog** (default off) — Phase D
-
-Any combination is valid. The confirmation dialog lists the selected
-phases before the run starts. Unticking **Infer** means Phase C (Full)
-uses whatever CORs are currently in the table (from a previous AI run
-or set manually). Unticking **Try** assumes try_center TIFFs already
-exist for every file.
-
-**Phase A — Try**
-   Runs a try reconstruction for each file through the standard batch
-   queue, producing the try-center TIFFs.
-
-.. figure:: /_static/screenshots/batch_ai_phase_a.png
-   :alt: Batch AI Phase A in progress
-   :align: center
-
-**Phase B — Inference**
-   One file per GPU slot. TomoGUI spawns a
-   ``python -m tomogui._infer_worker`` subprocess per file via the same
-   queue used for Phase A and C, pinned to one GPU via
-   ``CUDA_VISIBLE_DEVICES``. Each worker streams a line like
-
-   ::
-
-      [infer-worker] OK /data/.../sample_0007.h5 => 1024.3
-
-   and the GUI updates that row's COR and status in real time. A single
-   hung file only blocks its own GPU slot — the queue keeps feeding the
-   other GPUs.
+Phases A–C use the shared GPU queue (``_run_batch_with_queue``): one file
+per GPU slot, the next file dispatched when a slot frees. The number of
+slots is the **GPUs** box in the Batch controls. Unticking **Infer** makes
+Phase C use whatever CORs are already in the table.
 
 .. figure:: /_static/screenshots/batch_ai_phase_b.png
    :alt: Batch AI Phase B
    :align: center
 
-**Phase C — Full**
-   Files that produced a COR in Phase B are dispatched through the same
-   queue for Full reconstruction.
-
-.. figure:: /_static/screenshots/batch_ai_phase_c.png
-   :alt: Batch AI Phase C
-   :align: center
-
 **Phase D — TomoLog upload (optional)**
-   Tick the **TomoLog** phase checkbox before starting. After Phase C,
-   every file whose Full succeeded is uploaded to TomoLog using the
-   settings in the TomoLog panel on the right side. Uploads run one at
-   a time (network-bound, no need to parallelise). Row status shows
+   After Phase C, every file whose Full succeeded is uploaded with the
+   settings in the TomoLog panel, one at a time. Row status shows
    *Uploading…* → *Uploaded* or *Upload failed*.
 
 .. figure:: /_static/screenshots/batch_ai_summary.png
    :alt: Batch AI Reco summary
    :align: center
 
+CamRot — camera rotation estimate
+---------------------------------
+
+**CamRot** on the Main tab runs try + AI COR on the highlighted file twice,
+at ``--nsino 0.1`` and ``--nsino 0.9``, and estimates the camera tilt from
+the COR shift between the two rows:
+
+.. code-block:: text
+
+   angle = atan((COR_top − COR_bottom) / (0.8 × image height))
+
+The two slices are 0.8 × height apart. Needs a valid seed COR and the AI
+model paths.
+
 Fix COR Outliers
 ----------------
 
 Runs that use AI Reco (or a mix of manual + AI) occasionally produce a
 spurious COR for a single file — or leave some files with no COR at
-all. The Batch tab's **Fix COR Outliers** button handles both cases.
+all. The **Fix COR Outliers** button handles both cases.
 
 .. figure:: /_static/screenshots/batch_tab_fix_cor_settings.png
    :alt: Max COR delta spinbox and Fix COR Outliers button
    :align: center
 
-Algorithm
-~~~~~~~~~
-
 Group rows by **filename series** (``^(.*?)[._-]*(\d+)$`` on the
 filename stem — so ``sample_001.h5``, ``sample_002.h5``, … all share
-the ``sample`` series).
-
-For each series, two passes:
+the ``sample`` series). For each series, two passes:
 
 1. **Outlier replacement** — compute the series median and MAD. Flag
    any COR deviating by more than
@@ -125,37 +176,16 @@ For each series, two passes:
    (default **50 px**).
 2. **Missing-COR fill** — any selected row still empty is filled with
    the **mean** of all CORs in its series across the **whole table**
-   (not just the selected rows). A donor file can be anywhere in the
-   list, checked or not. If the series has 0 donors, the row is left
-   empty and reported.
-
-Both passes run in the same click.
+   (not just the selected rows). If the series has no donors, the row
+   is left empty and reported.
 
 .. figure:: /_static/screenshots/batch_tab_fix_cor_outliers.png
    :alt: Fix COR Outliers confirmation dialog
    :align: center
 
-Series tinting and auto-skip
-----------------------------
+Headless use
+------------
 
-**Series tinting** — each filename series gets its own subtle row
-background tint in the Batch table.
-
-.. figure:: /_static/screenshots/batch_tab_series_tint.png
-   :alt: Batch table with series tinting
-   :align: center
-
-**Auto-skip undersized files** — within a series, any file whose HDF5
-``/exchange/data`` array is noticeably smaller than its peers is marked
-*skipped* automatically (aborted acquisition).
-
-TomoLog auto-contrast
----------------------
-
-Leaving Min / Max blank in the TomoLog panel triggers a per-file
-**5 – 95 % percentile** auto-contrast. Useful when datasets have very
-different absolute intensity ranges.
-
-.. figure:: /_static/screenshots/tomolog_dialog.png
-   :alt: Tomolog panel
-   :align: center
+The same search is available without the GUI through ``tomogui-cli``
+(``ai-cor``, ``ai-full``, ``batch``). A FULL search there needs both
+``--model`` (FINE) and ``--bin-model`` (FULL). See :doc:`cli`.

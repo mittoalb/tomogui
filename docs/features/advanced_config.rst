@@ -1,49 +1,45 @@
 Advanced Configuration
 ======================
 
-The Advanced Config tab holds cross-cutting settings that apply to every
-reconstruction: remote host, number of GPUs, AI model path, and extra
-flags appended to every TomoCuPy invocation.
+The Advanced Config tab lets you run TomoCuPy from a configuration file
+instead of the parameter tabs.
 
 .. figure:: /_static/screenshots/advanced_config_tab.png
    :alt: Advanced Config tab
    :align: center
 
-Fields
-------
+Controls
+--------
 
-**Remote host** (``user@host``)
-   If set, Batch Try / Batch Full / Batch AI Reco SSH to this host and
-   run TomoCuPy there. Leave blank to run locally.
+**Enable config**
+   When ticked, Try, Full, AI Reco and the batch runs pass the text of
+   the matching editor to TomoCuPy as ``--config`` (written to a
+   temporary ``temp_*.conf`` in the data folder). Only the reconstruction
+   type, file name and COR come from the GUI; the parameter tabs are
+   ignored. AI Reco still adds its AI COR flags.
 
-**Number of GPUs**
-   How many GPUs to use in parallel for batch operations. *Batch Try* and
-   *Batch Full* allocate one TomoCuPy worker per GPU (``CUDA_VISIBLE_DEVICES``
-   set per worker). *Batch AI Reco* Phase B splits the file list across
-   this many ``_infer_worker`` subprocesses.
+**Try / Full config editors**
+   Two text editors, one for Try and one for Full, holding TomoCuPy
+   config-file text (``[section]`` headers and ``name = value`` lines, as
+   written by ``tomocupy init``).
 
-**AI model path**
-   Absolute path to the DINOv2 checkpoint used by AI Reco. The path is
-   interpreted on the reconstruction host — if you use a remote host, it
-   must be valid there.
+**Load Config / Save Config**
+   Load a config file into, or save it from, the editor you last clicked
+   (Try by default).
 
-**Extra flags**
-   Free-form flags appended to every TomoCuPy command. Useful for ad-hoc
-   overrides without touching the parameter tabs.
+**Save Params**
+   Store the current tab values for the highlighted dataset in
+   ``recon_params.json`` (see :doc:`reconstruction_params`).
 
-Persistence
------------
+Where the other settings live
+-----------------------------
 
-All fields in this tab are persisted to the TomoGUI settings file and
-reloaded on launch. Batch runs read these values at dispatch time, so
-changes apply to the next job immediately.
+Settings that older versions kept on this tab are now elsewhere:
 
-Config file editing
--------------------
-
-For advanced users, the underlying TomoCuPy configuration file can be
-opened directly from the Advanced Config tab and edited in a text
-widget. Changes are saved back to the file on disk when you click
-*Save*.
+- **Batch machine, GPUs, min VRAM, Terminal** — the Batch controls on the
+  Main tab. Remote hosts (user, host, conda env) are set with the ⚙
+  button next to the machine box. See :doc:`/advanced/gpu_management` and
+  :doc:`/advanced/ssh_setup`.
+- **AI model paths** — the AI COR tab. See :doc:`/user_guide/ai_reco`.
 
 See the TomoCuPy documentation for the full config file reference.

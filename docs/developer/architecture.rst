@@ -3,23 +3,36 @@ Architecture
 
 High-level view of TomoGUI internals for developers and contributors.
 
-Packages
---------
+Modules
+-------
 
-``tomogui`` (``src/tomogui/``)
-   Main GUI package. The ``TomoGUI`` class in ``gui.py`` is the PyQt5
-   ``QWidget`` that assembles every tab.
+``tomogui.gui``
+   The ``TomoGUI`` ``QWidget``: every tab, the batch queue, command
+   building and subprocess dispatch.
 
-``tomogui._infer_worker``
-   Standalone CLI worker. Takes a data folder, model path, and **one
-   file** per invocation (it also accepts a list of files, unused by
-   the current GUI); runs DINOv2 inference on that file's try_center
-   TIFFs and writes ``center_of_rotation.txt``.
+``tomogui.headless``
+   GUI-free core: path helpers, ``rot_cen.json`` I/O, blocked-view
+   detection, TomoCuPy command builders, the subprocess launcher and
+   batch orchestration. Used by ``tomogui-cli`` and importable from Python.
 
-``tomogui._tomocor_infer``
-   Bundled copy of the tomocor inference code (``inference.py``,
-   ``model_archs.py``, ``_utils.py``) so TomoGUI can run AI Reco
-   without requiring ``tomocor`` separately.
+``tomogui.cli``
+   ``tomogui-cli`` entry point on top of ``headless`` (see
+   :doc:`/user_guide/cli`).
+
+``tomogui.claude_panel``
+   The *Claude* tab next to the log: runs headless Claude Code with a
+   snapshot of the GUI state and applies the parameter changes it returns.
+
+``tomogui.chatbot``
+   The *Ask recon* chat dialog (Anthropic API) with a TomoCuPy parameter
+   reference in ``chatbot_knowledge.md``.
+
+``tomogui.hdf5_viewer``, ``tomogui.batch_progress_window``, ``tomogui.theme_manager``
+   HDF5 viewer dialog, batch progress / queue windows, light and dark
+   themes.
+
+There is no inference code in TomoGUI any more: the AI COR model runs
+inside TomoCuPy (``tomocupy.ai``).
 
 Layering
 --------
@@ -28,73 +41,90 @@ Layering
 
    ┌──────────────────────────────────────────┐
    │          PyQt5 GUI (gui.py)              │
-   │  Main / Batch / HDF5 Viewer / Advanced   │
+   │  tabs • batch queue • viewer • Claude    │
    └──────────────────────────────────────────┘
-                   │
+                   │  builds command lines
                    ▼
    ┌──────────────────────────────────────────┐
    │    Subprocess dispatch (local / SSH)     │
-   │   TomoCuPy • _infer_worker • tomolog     │
+   │          tomocupy • tomolog              │
    └──────────────────────────────────────────┘
                    │
                    ▼
    ┌──────────────────────────────────────────┐
-   │  Torch / DINOv2 • CUDA • HDF5 / TIFF IO  │
+   │  TomoCuPy: CuPy recon + torch AI COR     │
    └──────────────────────────────────────────┘
 
 Key subsystems
 --------------
 
+Command building
+~~~~~~~~~~~~~~~~
+
+Each parameter tab keeps a ``{flag: (kind, widget, include_checkbox,
+default)}`` dict (``param_widgets``, ``rings_widgets``, …, ``ai_widgets``)
+and a ``_gather_*_args`` method that emits the ticked rows. A command is
+assembled as::
+
+   tomocupy <recon|recon_steps> --reconstruction-type <try|full>
+            --file-name <f> <COR flags> <tab flags…>
+
+then passed through:
+
+- ``_apply_ai_cor`` — for AI runs, strips stale AI flags and appends
+  ``--rotation-axis-method ai``, ``--ai-search-method`` and the AI COR tab
+  flags last (argparse keeps the last value). Adds
+  ``--bin-infer-cache-preprocessed`` for FULL searches on ``recon_steps``.
+- ``_inject_recon_folder`` — sets ``--out-path-name`` from the Recon
+  Folder bar.
+- ``_inject_blocked_views`` — adds the dataset's detected
+  ``--blocked-views``.
+- ``_warn_recon_ignored`` — logs a warning when ``recon`` is given
+  settings it discards.
+
+TomoCuPy parses with ``parse_known_args``, so unknown flags are dropped
+silently. Keep tab flags in sync with ``tomocupy/config.py``.
+
 Unified batch queue
 ~~~~~~~~~~~~~~~~~~~
 
 ``_run_batch_with_queue(files, recon_type, num_gpus, machine)`` is the
-single entry point for all parallel batch dispatch. ``recon_type`` is
-``'try'``, ``'full'``, or ``'infer'``; the only per-type variation is
-inside ``_start_batch_job_async``, which builds the appropriate
-subprocess command (``tomocupy …`` vs
-``python -m tomogui._infer_worker …``). Polling uses
-``QApplication.processEvents()`` rather than blocking ``QThread``
-waits so the GUI stays responsive.
+single entry point for parallel batch dispatch. ``recon_type`` is
+``'try'``, ``'full'`` or ``'infer'``; ``_start_batch_job_async`` builds the
+command (``'infer'`` = try + AI COR) and wraps it with SSH via
+``_get_batch_machine_command`` for remote machines. Polling uses
+``QApplication.processEvents()`` so the GUI stays responsive.
 
 AI Reco pipeline
 ~~~~~~~~~~~~~~~~
 
-``_batch_run_ai_selected`` orchestrates four phases, each a call to
-``_run_batch_with_queue`` (Phase D is a sequential loop instead):
+``_batch_run_ai_selected`` runs up to four phases:
 
-- **A** — ``try`` reconstructions.
-- **B** — ``infer`` (one file per GPU slot). ``_on_infer_output`` parses
-  ``[infer-worker] OK <path> => <cor>`` lines and updates the row's
-  COR input live. On clean exit the completion handler in
-  ``_run_batch_with_queue`` also reads ``center_of_rotation.txt`` as a
-  fallback.
-- **C** — ``full`` reconstructions on files whose Phase B produced a
-  COR.
-- **D** *(optional, gated by the ``batch_ai_upload_tomolog`` checkbox)*
-  — sequential ``_run_tomolog_for_file`` calls for every file whose
-  Full completed successfully.
+- **A** — ``try`` (skipped automatically when B runs).
+- **B** — ``infer``: one try + AI COR TomoCuPy call per file. The COR is
+  read from ``center_of_rotation.txt`` (mean of the tied candidates).
+- **C** — ``full`` on files with a COR.
+- **D** *(optional)* — sequential ``_run_tomolog_for_file`` uploads.
 
 Fix COR Outliers
 ~~~~~~~~~~~~~~~~
 
-Pure-Python routine in ``gui.py`` (``_fix_cor_outliers``). Two passes
-on one click:
+Pure-Python routine ``_fix_cor_outliers``. Two passes on one click:
 
-1. Group selected rows by filename series
-   (``^(.*?)[._-]*(\d+)$``). Within each series, compute median and
-   MAD; flag deviations greater than
-   ``min(max_delta, max(10, 5·MAD))``; replace flagged values with the
-   average of the two nearest non-flagged neighbours by index.
+1. Group selected rows by filename series (``^(.*?)[._-]*(\d+)$``).
+   Within each series, compute median and MAD; flag deviations greater
+   than ``min(max_delta, max(10, 5·MAD))``; replace flagged values with
+   the average of the two nearest non-flagged neighbours by index.
 2. Fill any still-empty selected rows with the mean of CORs in their
    series across the **whole table** (donor rows can be unchecked).
 
-Per-dataset parameter persistence
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Persistence
+~~~~~~~~~~~
 
-Every reconstruction parameter tab writes its state to a JSON sidecar
-next to the projection HDF5 file. Selecting the file reloads that
-sidecar; ``Apply parameters to selected`` copies the sidecar to other
-rows.
+Files in the data folder:
+
+- ``rot_cen.json`` — ``{full_path: cor}``
+- ``recon_params.json`` — per-file tab values and include states
+- ``blocked_views.json`` — per-file ``--blocked-views`` values
 
 See :doc:`api_reference` for a curated API overview.

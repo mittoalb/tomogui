@@ -19,8 +19,8 @@ Features
 - **Fix COR Outliers** with series grouping, configurable max delta, and
   automatic series-mean fill for missing CORs
 - **Delete Selected** with confirmation
-- per-file streaming status during inference; live COR updates
-- unified GPU queue: one reconstruction / inference process per GPU slot
+- live per-file status and COR updates
+- unified GPU queue: one TomoCuPy process per GPU slot
 - remote SSH execution
 
 File table
@@ -35,8 +35,14 @@ File table
 +-----+--------+---------------------------------------------------+
 | 2   | COR    | Per-row COR input                                 |
 +-----+--------+---------------------------------------------------+
-| 3   | Status | Queued / Running / Inferring / Uploading / Done / |
-|     |        | Failed                                            |
+| 3   | Status | Queued / Running / Done try / Full / Failed /     |
+|     |        | Skipped / Uploaded                                |
++-----+--------+---------------------------------------------------+
+| 4   | Size   | File size                                         |
++-----+--------+---------------------------------------------------+
+| 5   | Pixel  | Projection stack size, nx × ny × nprojs           |
++-----+--------+---------------------------------------------------+
+| 6   | View   | *View Data* — open the file in the HDF5 viewer    |
 +-----+--------+---------------------------------------------------+
 
 Rows are tinted by their filename series.
@@ -45,9 +51,8 @@ Rows are tinted by their filename series.
    :alt: Batch table with series tinting
    :align: center
 
-Right-click on a row opens a context menu with *Edit parameters*,
-*Apply parameters to selected*, *View Try / View Full*, and
-*Delete from list*.
+Clicking a row makes it the highlighted dataset: its saved parameters
+are loaded into the tabs and *View Try* / *View Full* show its output.
 
 Selection
 ~~~~~~~~~
@@ -83,22 +88,24 @@ to the button let you pick which phases to run:
 - **Full** (default on) — Phase C
 - **TomoLog** (default off) — Phase D
 
-Skipping **Try** assumes try_center TIFFs already exist on disk.
-Skipping **Infer** makes **Full** use whatever CORs are already in the
-table.
+**Try** is skipped automatically when **Infer** is on, because Phase B
+already includes the try. Skipping **Infer** makes **Full** use whatever
+CORs are already in the table.
 
 **Phase A — Try**
-   Try reconstruction for every checked row.
+   Plain try reconstruction for every checked row (only when **Infer** is
+   off).
 
 .. figure:: /_static/screenshots/batch_ai_phase_a.png
    :alt: Phase A
    :align: center
 
-**Phase B — Inference**
-   One ``python -m tomogui._infer_worker`` per file, per GPU slot. Worker
-   prints ``[infer-worker] OK <path> => <cor>``; the GUI updates that
-   row's COR and status the moment it sees the line. A hung file only
-   blocks its own GPU slot — the rest of the queue keeps flowing.
+**Phase B — Try + AI COR**
+   One TomoCuPy try + AI COR call per file, per GPU slot. When a file
+   finishes, TomoGUI reads ``center_of_rotation.txt`` and updates that
+   row's COR and status. A hung file only blocks its own GPU slot — the
+   rest of the queue keeps flowing. See :doc:`/user_guide/ai_reco` for the
+   search settings.
 
 .. figure:: /_static/screenshots/batch_ai_phase_b.png
    :alt: Phase B
@@ -164,8 +171,9 @@ Does **not** touch anything on disk.
 Remote execution
 ----------------
 
-Set *Remote host* in :doc:`advanced_config`. The batch queue SSHes to
-the remote host, runs TomoCuPy / ``_infer_worker`` there with
-``CUDA_VISIBLE_DEVICES`` per worker, and streams stdout back.
+Pick a remote machine in the Batch controls (hosts are defined with the
+⚙ button). The batch queue SSHes to the host, activates its conda env,
+runs TomoCuPy there with ``CUDA_VISIBLE_DEVICES`` per job, and streams
+the output back.
 
 See :doc:`/advanced/ssh_setup` and :doc:`/advanced/gpu_management`.

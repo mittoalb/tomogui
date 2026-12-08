@@ -33,14 +33,17 @@ Middle section — common parameters
      binning options
 
 Action buttons
-   - **Try** — runs TomoCuPy try-reconstruction over the current slice
-     range with a grid of candidate CORs. Output:
-     ``<folder>_rec/try_center/<dataset>/center*.tiff``.
+   - **Try** — runs a TomoCuPy try reconstruction of one slice at a grid
+     of candidate CORs. Output: ``<recon folder>/try_center/<dataset>/``.
    - **View Try** — opens the try-grid in the right-hand image panel
      with the COR slider active.
-   - **AI Reco** — runs DINOv2 inference over the try-grid TIFFs and
-     populates the COR field with the chosen value (see
+   - **AI Reco** — runs try + AI COR search in one TomoCuPy call, writes
+     the chosen COR to the row and starts Full with it (see
      :doc:`/user_guide/ai_reco`).
+   - **CamRot** — estimates the camera tilt from AI CORs at the top and
+     bottom of the image.
+   - **Blocked Views** — detects projections where the beam was blocked
+     and excludes them (see :doc:`/user_guide/reconstruction`).
    - **Full** — runs Full reconstruction with the current COR.
    - **View Full** — opens the full reconstruction volume with the
      slice slider active.
@@ -50,10 +53,10 @@ Action buttons
 Reconstruction parameter tabs
 -----------------------------
 
-Below the Main tab row are per-category tabs that expose every TomoCuPy
-flag: Recon, Hardening, Phase, Rings, Geometry, Data, Performance. Each
-tab's values are persisted to a per-dataset JSON sidecar so loading the
-same file later restores them.
+Next to the Main tab are the per-category TomoCuPy tabs: Reconstruction,
+Hardening, Phase, Rings, Geometry, Data, Performance and AI COR. Each
+tab's values are stored per dataset in ``recon_params.json`` so loading
+the same file later restores them.
 
 See :doc:`reconstruction_params` for the full parameter reference.
 
@@ -82,5 +85,7 @@ manually.
 Log output
 ----------
 
-Below the left panel, a colour-coded log shows command status, progress
-lines from TomoCuPy / AI Reco subprocesses, and warnings / errors.
+Below the left panel, a colour-coded log shows each TomoCuPy command
+before it runs, status, and warnings / errors. The **Claude** tab next to
+it is an assistant that can run test reconstructions and set parameters
+(see :doc:`/user_guide/interface_overview`).

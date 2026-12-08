@@ -3,8 +3,9 @@ TomoGUI Documentation
 
 **TomoGUI** is a comprehensive PyQt5 GUI for tomographic reconstruction at APS
 beamline 32-ID. It drives **TomoCuPy** for CPU/GPU reconstruction, integrates
-**TomoLog** for automated reporting, and ships a **DINOv2-based AI
-center-of-rotation (COR) finder** that can run across multiple GPUs.
+**TomoLog** for automated reporting, and drives TomoCuPy's **DINOv2-based
+AI center-of-rotation (COR) search** for single files and batches across
+multiple GPUs.
 
 .. figure:: /_static/screenshots/main_window.png
    :alt: TomoGUI main window
@@ -26,8 +27,10 @@ TomoGUI provides an intuitive interface for:
 
 - **Interactive reconstruction** (Try / Full) on a single dataset
 - **Batch processing** of hundreds of datasets with parallel GPU execution
-- **AI Reco** — DINOv2-based automatic COR discovery, single-file and batch,
-  with a 3-phase pipeline (Try → multi-GPU Inference → Full)
+- **AI Reco** — automatic COR search run inside TomoCuPy, single-file and
+  batch (Try + AI COR → Full → optional TomoLog upload)
+- **Blocked-view detection** and **camera-rotation (CamRot)** estimates
+- **tomogui-cli** — the same reconstructions without a display
 - **Fix COR Outliers** — detects and corrects bad CORs within filename-based
   series using median + MAD, capped by a user-configurable max delta
 - **Series-aware batch operations** — visual series tinting in the table,
@@ -35,6 +38,7 @@ TomoGUI provides an intuitive interface for:
 - **TomoLog integration** — automatic PDF reporting with per-file 5–95 %
   percentile auto-contrast
 - **Multi-machine support** via SSH to remote reconstruction nodes
+- **Claude panel** and **Ask recon** chat for help with parameters
 - **Persistent layout & per-dataset reconstruction parameters**
 - **Bright / Dark theme** support
 
@@ -42,8 +46,8 @@ TomoGUI provides an intuitive interface for:
    :alt: TomoGUI top tab bar
    :align: center
 
-   Top tab bar: Main, Batch, HDF5 Viewer, Advanced Config, and auxiliary
-   tools.
+   Top tab bar: Main, the TomoCuPy parameter tabs, AI COR, Advanced
+   Config and Batch Processing.
 
 Quick Start
 -----------
@@ -83,9 +87,18 @@ What's new
 
 Recent additions (see the User Guide and Features sections for detail):
 
-- **Batch AI Reco** with a 3-phase pipeline and true multi-GPU inference
-  (Phase B spawns one worker per GPU, each pinned via
-  ``CUDA_VISIBLE_DEVICES``).
+- **Parameter tabs in sync with TomoCuPy 1.1** — new ``--save-format``
+  choices (``h5`` single file by default, ``h5links``, ``zarr``),
+  ``FourierFilter`` / ``farago`` phase retrieval, ``entropy`` COR method,
+  AI search binning; a warning when ``recon`` would ignore phase /
+  laminography settings.
+- **AI COR inside TomoCuPy** — one try + AI call per file; FULL search
+  over the whole detector width with relative bins; preprocessed data
+  reused across search stages under ``recon_steps``.
+- **Blocked Views** detection and **CamRot** camera-tilt estimate.
+- **tomogui-cli** headless driver (see :doc:`user_guide/cli`).
+- **Batch AI Reco** with per-phase selection and multi-GPU dispatch, one
+  file per GPU slot pinned via ``CUDA_VISIBLE_DEVICES``.
 - **Fix COR Outliers** groups rows by filename series
   (``^(.*?)[._-]*(\d+)$``) and flags any COR that deviates from the
   series median by more than a user-set threshold (default 50 px).
@@ -96,9 +109,6 @@ Recent additions (see the User Guide and Features sections for detail):
 - **Shift-click range selection** in the batch table.
 - **TomoLog auto-contrast** — leaving Min/Max blank in the TomoLog dialog
   triggers a 5–95 % percentile auto-contrast per file.
-- **Per-file streaming status** in Phase B — each row's status updates as
-  its file finishes inference, and the progress bar reflects true
-  completion rather than 100 % from the start.
 
 Table of Contents
 -----------------
@@ -113,6 +123,7 @@ Table of Contents
    user_guide/reconstruction
    user_guide/ai_reco
    user_guide/batch_processing
+   user_guide/cli
    user_guide/themes
 
 .. toctree::
