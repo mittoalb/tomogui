@@ -161,14 +161,14 @@ The classifier is a **DINOv2 ViT-Base** (518 px input, patch_size=14, embed_dim=
 | `--fbp-filter` | `none\|ramp\|shepp\|hann\|hamming\|parzen\|cosine\|cosine2`, default `parzen` | FBP filter. `parzen` = balanced; `ramp` = sharpest, noisiest; `hann`/`hamming` = smoother. |
 | `--rotation-axis` | float, default `-1.0` | The COR (px). `-1.0` means "use auto" if `--rotation-axis-auto auto`. |
 | `--rotation-axis-auto` | `manual\|auto`, default `manual` | Whether tomocupy *classical* search picks COR. Independent of tomogui's AI Reco. |
-| `--rotation-axis-method` | `sift\|vo`, default `sift` | Classical auto-COR algorithm. `sift` more robust; `vo` is Vo et al. |
+| `--rotation-axis-method` | `sift\|vo\|entropy` (AI COR adds `ai`), default `sift` | Classical auto-COR algorithm. `sift` more robust; `vo` is Vo et al.; `entropy` minimizes reconstruction entropy (tuned by `--rotation-axis-entropy-mask`, default `0.9`). |
 | `--rotation-axis-pairs` | list, default `[0,0]` | Projection pairs for COR search. Example `[0,1499]` for 180° scan, `[0,1499,749,2249]` for 360°. |
 | `--rotation-axis-sift-threshold` | float, default `0.5` | SIFT match quality during classical auto-COR. |
 | `--minus-log` | `True\|False`, default `True` | `-log()` to convert intensity to optical density. Disable only if data is already in OD. |
 | `--flat-linear` | `True\|False`, default `False` | Linearly interpolate between pre/post flats. `False` uses the first flat only. |
 | `--blocked-views` | list, default `none` | Angle range(s) to exclude. E.g. `[[0,1.2],[3,3.14]]`. |
 | `--clear-folder` | `True\|False`, default `False` | Wipe output folder before reconstructing. |
-| `--save-format` | `tiff\|h5\|h5sino\|h5nolinks`, default `tiff` | Output container format. |
+| `--save-format` | `h5\|h5links\|h5sino\|tiff\|zarr`, default `h5` | Output container format. `h5` = one self-contained `<proj>_rec.h5` (formerly spelled `h5nolinks`); `h5links` = virtual dataset over a `_parts/` dir (what `h5` used to mean); `h5sino` = projection-domain output; `zarr` = multiscale store (set `--zarr-compression`, `--zarr-chunk`; the GUI viewer can't display it). |
 | `--reconstruction-algorithm` | see Critical section | `recon`: `fourierrec\|lprec\|linerec`. `recon_steps`: `fourierrec\|linerec`. Default `fourierrec`. |
 | `--reconstruction-type` | `full\|try` (`recon_steps` adds `try_lamino`), default `try` | Set automatically by **Try**/**Full** buttons. |
 | `--find-center-start-row` / `--find-center-end-row` | int, defaults `0` / `-1` | Row range used by classical auto-COR. `-1` = last row. |
@@ -188,8 +188,8 @@ If the user asks about phase retrieval, **always confirm they have the method dr
 
 | Flag | Type / Default | Notes |
 |---|---|---|
-| `--retrieve-phase-method` | `none\|paganin\|Gpaganin`, default `none` | `paganin` = standard Paganin (single-distance, homogeneous sample). `Gpaganin` = Generalized Paganin (more flexible; uses extra params below). Note the capital G. |
-| `--energy` | float (keV), default `0` | Required for both Paganin variants. From beamline metadata. |
+| `--retrieve-phase-method` | `none\|paganin\|Gpaganin\|FourierFilter\|farago`, default `none` | `paganin` = standard Paganin (single-distance, homogeneous sample). `Gpaganin` = Generalized Paganin (more flexible; uses extra params below). Note the capital G. `FourierFilter` uses `--FFratio`, `--FFdim`, `--FFlog`, `--FFpad`. `recon_steps` only. |
+| `--energy` | float (keV), default `20` | Required for both Paganin variants. From beamline metadata. |
 | `--propagation-distance` | float (mm), default `0` | Sample-to-detector distance. Required. |
 | `--pixel-size` | float (μm), default `0` | Effective detector pixel size at sample plane. Required. |
 | `--retrieve-phase-alpha` | float, default `0` | Regularization. Lower = sharper edges; higher = smoother. (Not just `--alpha`.) |
@@ -214,11 +214,11 @@ If the user asks about phase retrieval, **always confirm they have the method dr
 |---|---|---|---|
 | `--fw-filter` | `haar\|db5\|sym5\|sym16`, default `sym16` | fw | Wavelet basis. |
 | `--fw-level` | int, default `7` | fw | Decomposition level. Higher = coarser stripes removed. |
-| `--fw-pad` | flag, default `True` | fw | Pad sinogram with zeros. |
+| `--fw-pad` | flag, default `True` | fw | Pad sinogram with zeros. Always on (store_true with default True), so the GUI doesn't offer it. |
 | `--fw-sigma` | float, default `1` | fw | Damping parameter. |
 | `--ti-beta` | float (0,1), default `0.022` | ti | Titarenko regularization. |
 | `--ti-mask` | float (0,1), default `1` | ti | Mask size. |
-| `--vo-all-dim` | int, default `1` | vo-all | Window dimension. |
+| `--vo-all-dim` | `1\|2`, default `1` | vo-all | Median-filter dimension. The GUI omits the flag when it is 1 (tomocupy gives it no type, so an explicit `1` would arrive as a string and run the 2D filter). |
 | `--vo-all-la-size` | int, default `61` | vo-all | Median window for large stripes. |
 | `--vo-all-sm-size` | int, default `21` | vo-all | Median window for small/medium stripes. |
 | `--vo-all-snr` | float, default `3` | vo-all | Ratio for locating large stripes. Greater = less sensitive. |
