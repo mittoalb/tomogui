@@ -559,6 +559,12 @@ class TomoGUI(QWidget):
         others_ops.addWidget(ask_claude_btn)
         main_tab.addLayout(others_ops)
 
+        # Table + batch rows (upper pane) and Log/Claude (lower pane) share a
+        # vertical splitter so the chat box can be resized by dragging.
+        upper_pane = QWidget()
+        upper_box = QVBoxLayout(upper_pane)
+        upper_box.setContentsMargins(0, 0, 0, 0)
+
         # Row 4 - batch process table
         self.batch_file_main_table = QTableWidget()
         self.batch_file_main_table.cellClicked.connect(self.on_table_row_clicked)
@@ -591,7 +597,7 @@ class TomoGUI(QWidget):
         self.batch_file_main_table.setColumnWidth(4, 90)   # Size
         self.batch_file_main_table.setColumnWidth(5, 140)  # Pixel
         self.batch_file_main_table.setColumnWidth(6, 100)  # View Data
-        main_tab.addWidget(self.batch_file_main_table)
+        upper_box.addWidget(self.batch_file_main_table)
         # Row 5: batch process operations — SPLIT into three rows so the
         # ~27 widgets stop queueing off the right edge of a narrow panel.
         #   Row 5a: machine / resources / queue window
@@ -663,7 +669,7 @@ class TomoGUI(QWidget):
         show_queue_btn.clicked.connect(self._show_job_queue)
         batch_ops.addWidget(show_queue_btn)
 
-        main_tab.addLayout(batch_ops)
+        upper_box.addLayout(batch_ops)
 
         # ---------- Row 5b: selection + batch run buttons + phase cbs ----
         batch_ops = QHBoxLayout()
@@ -740,7 +746,7 @@ class TomoGUI(QWidget):
         # Back-compat alias (still read by older code paths / docs).
         self.batch_ai_upload_tomolog = self.batch_ai_phase_tomolog
         batch_ops.addStretch(1)
-        main_tab.addLayout(batch_ops)
+        upper_box.addLayout(batch_ops)
 
         # ---------- Row 5c: COR maintenance + size filter + delete -------
         batch_ops = QHBoxLayout()
@@ -817,9 +823,11 @@ class TomoGUI(QWidget):
         delete_sel_btn.setToolTip("Delete the selected HDF5 files from disk (with confirmation)")
         delete_sel_btn.clicked.connect(self._delete_selected_files)
         batch_ops.addWidget(delete_sel_btn)
-        main_tab.addLayout(batch_ops)
+        upper_box.addLayout(batch_ops)
         #Row 6: log + Claude (tabs share the space), Claude input bar below
-        log_box = QVBoxLayout()
+        lower_pane = QWidget()
+        log_box = QVBoxLayout(lower_pane)
+        log_box.setContentsMargins(0, 0, 0, 0)
         self.log_output = QTextEdit()
         self.log_output.setReadOnly(True)
         self.log_output.setStyleSheet("QTextEdit { font-size: 11pt; }")
@@ -831,12 +839,25 @@ class TomoGUI(QWidget):
         self.log_tabs = QTabWidget()
         self.log_tabs.addTab(self.log_output, "Log")
         self.log_tabs.addTab(self.claude.view, "Claude")
-        self.log_tabs.setFixedHeight(220)
+        self.log_tabs.setMinimumHeight(80)
         self.claude.send_btn.clicked.connect(lambda: self.log_tabs.setCurrentWidget(self.claude.view))
         self.claude.input.returnPressed.connect(lambda: self.log_tabs.setCurrentWidget(self.claude.view))
-        log_box.addWidget(self.log_tabs)
+        log_box.addWidget(self.log_tabs, 1)
         log_box.addWidget(self.claude.bar)
-        main_tab.addLayout(log_box)
+
+        self.main_vsplit = QSplitter(Qt.Vertical)
+        self.main_vsplit.setChildrenCollapsible(False)
+        self.main_vsplit.setHandleWidth(8)
+        self.main_vsplit.setStyleSheet(
+            "QSplitter::handle { background: #555; }"
+            "QSplitter::handle:hover { background: #1a8cff; }"
+        )
+        self.main_vsplit.addWidget(upper_pane)
+        self.main_vsplit.addWidget(lower_pane)
+        self.main_vsplit.setStretchFactor(0, 1)
+        self.main_vsplit.setStretchFactor(1, 0)
+        self.main_vsplit.setSizes([600, 280])
+        main_tab.addWidget(self.main_vsplit, 1)
 
         # Sync Acquisition button (bottom of left panel)
         sync_row = QHBoxLayout()
@@ -1076,20 +1097,22 @@ class TomoGUI(QWidget):
         self.pixel_size_input = QDoubleSpinBox()
         self.pixel_size_input.setDecimals(4)
         self.pixel_size_input.setRange(0.0, 1e6)
-        self.pixel_size_input.setSingleStep(0.1)
+        self.pixel_size_input.setSingleStep(0.001)
         self.pixel_size_input.setValue(1.0)
         self.pixel_size_input.setFixedWidth(80)
         self.pixel_size_input.setStyleSheet("font-size: 11pt;")
         self.pixel_size_input.setToolTip(
-            "Pixel size in µm (per detector pixel). Auto-filled from the "
-            "HDF5 /measurement/instrument/detection_system/objective/resolution "
-            "key when available."
+            "Sample pixel size in µm of the unbinned projections. Filled from "
+            "the scan's metadata (objective/resolution, converted from its "
+            "units — nm at 32-ID) each time a reconstruction is viewed. The "
+            "bar also accounts for reconstruction binning, detected from the "
+            "image width."
         )
         self.pixel_size_input.valueChanged.connect(self._on_pixel_size_changed)
         toolbar_row.addWidget(self.pixel_size_input)
 
         self.scalebar_length_label = QLabel("—")
-        self.scalebar_length_label.setFixedWidth(55)
+        self.scalebar_length_label.setMinimumWidth(55)
         self.scalebar_length_label.setStyleSheet(
             "font-size: 11pt; color: #888;"
         )
@@ -5745,42 +5768,64 @@ class TomoGUI(QWidget):
                 return n * (10.0 ** exp)
         return 10.0 ** exp
 
-    def _read_pixel_size_from_h5(self, h5_path):
-        """Return pixel size in µm from the raw HDF5, or None.
+    @staticmethod
+    def _h5_scalar(f, key):
+        """(value, units) of a metadata dataset, or (None, '')."""
+        if key not in f:
+            return None, ""
+        ds = f[key]
+        val = ds[()]
+        if np.ndim(val):
+            val = val[0]
+        if isinstance(val, bytes):
+            val = val.decode(errors="ignore")
+        units = ds.attrs.get("units", ds.attrs.get("unit", b""))
+        if isinstance(units, bytes):
+            units = units.decode(errors="ignore")
+        return val, str(units).strip()
 
-        Prefers the projection resolution key (already includes objective
-        magnification). Falls back to the bare detector pixel size, which
-        is a sensor-pixel value — reasonable default when no objective
-        resolution is stored.
+    _UM_PER_UNIT = {"nm": 1e-3, "um": 1.0, "µm": 1.0, "μm": 1.0, "micron": 1.0,
+                    "microns": 1.0, "mm": 1e3}
+
+    def _read_pixel_size_from_h5(self, h5_path):
+        """Return (sample pixel size in µm, raw image width) from the scan's
+        metadata, or (None, width).
+
+        objective/resolution is the sample-plane pixel size (stored in nm at
+        32-ID); converted with its units attribute (nm assumed when absent,
+        as tomolog does). Without it, fall back to tomolog's micro-CT rule:
+        detector pixel_size (µm) / objective magnification.
         """
-        if not h5_path or not isinstance(h5_path, str):
-            return None
-        if not h5_path.lower().endswith(('.h5', '.hdf', '.hdf5')):
-            return None
+        if not (isinstance(h5_path, str) and h5_path.lower().endswith(('.h5', '.hdf', '.hdf5'))):
+            return None, None
         try:
             with h5py.File(h5_path, 'r', locking=False) as f:
-                for key in (
-                    '/measurement/instrument/detection_system/objective/resolution',
-                    '/measurement/instrument/detector/pixel_size',
-                ):
-                    if key not in f:
-                        continue
-                    try:
-                        val = f[key][()]
-                        v = float(val if np.ndim(val) == 0 else val[0])
-                        if v > 0:
-                            return v
-                    except (TypeError, ValueError):
-                        continue
+                width = f['/exchange/data'].shape[-1] if '/exchange/data' in f else None
+                base = '/measurement/instrument/'
+                res, res_u = self._h5_scalar(f, base + 'detection_system/objective/resolution')
+                try:
+                    if res is not None and float(res) > 0:
+                        return float(res) * self._UM_PER_UNIT.get(res_u or "nm", 1e-3), width
+                except (TypeError, ValueError):
+                    pass
+                px, px_u = self._h5_scalar(f, base + 'detector/pixel_size')
+                mag, _ = self._h5_scalar(f, base + 'detection_system/objective/magnification')
+                try:
+                    mag = float(str(mag).lower().replace('x', '')) if mag is not None else 1.0
+                    if px is not None and float(px) > 0 and mag > 0:
+                        return float(px) * self._UM_PER_UNIT.get(px_u or "um", 1.0) / mag, width
+                except (TypeError, ValueError):
+                    pass
+                return None, width
         except (OSError, KeyError):
-            return None
-        return None
+            return None, None
 
     def _prefill_pixel_size(self, h5_path):
         """Called from the view handlers. Silent on failure — user can
         type a value by hand. Blocks the spinbox signal so this doesn't
         trigger a redraw before the image is actually on-screen."""
-        px = self._read_pixel_size_from_h5(h5_path)
+        px, width = self._read_pixel_size_from_h5(h5_path)
+        self._scalebar_raw_width = width
         if px is None:
             return
         try:
@@ -5789,6 +5834,16 @@ class TomoGUI(QWidget):
         finally:
             self.pixel_size_input.blockSignals(False)
         self._scalebar_px_size_um = px
+
+    def _scalebar_binning(self):
+        """Reconstruction binning of the displayed image, from its width vs
+        the raw projection width (tomocupy --binning halves it per level).
+        floor() keeps the float16 power-of-two crop from reading as binning."""
+        raw_w = getattr(self, '_scalebar_raw_width', None)
+        img = getattr(self, '_current_img', None)
+        if not raw_w or img is None or img.shape[-1] <= 0 or raw_w <= img.shape[-1]:
+            return 1
+        return 2 ** int(np.floor(np.log2(raw_w / img.shape[-1]) + 1e-6))
 
     def _on_pixel_size_changed(self, value):
         self._scalebar_px_size_um = float(value or 0)
@@ -5843,7 +5898,8 @@ class TomoGUI(QWidget):
         if getattr(self, '_current_img', None) is None:
             self._hide_scalebar()
             return
-        px_size = float(getattr(self, '_scalebar_px_size_um', 0) or 0)
+        binning = self._scalebar_binning()
+        px_size = float(getattr(self, '_scalebar_px_size_um', 0) or 0) * binning
         if px_size <= 0:
             self._hide_scalebar()
             self.scalebar_length_label.setText("—")
@@ -5893,8 +5949,12 @@ class TomoGUI(QWidget):
         if self._scalebar_bar_widget is None:
             return
 
-        text = (f"{bar_um / 1000:g} mm"
-                if bar_um >= 1000 else f"{bar_um:g} µm")
+        if bar_um >= 1000:
+            text = f"{bar_um / 1000:g} mm"
+        elif bar_um >= 1:
+            text = f"{bar_um:g} µm"
+        else:
+            text = f"{bar_um * 1000:g} nm"
         self._scalebar_text_widget.setText(text)
         self._scalebar_text_widget.adjustSize()
 
@@ -5915,7 +5975,7 @@ class TomoGUI(QWidget):
         self._scalebar_text_widget.show()
         self._scalebar_bar_widget.raise_()
         self._scalebar_text_widget.raise_()
-        self.scalebar_length_label.setText(text)
+        self.scalebar_length_label.setText(text + (f" (bin {binning})" if binning > 1 else ""))
 
     def update_raw_slice(self):
         idx = self.slice_slider.value()

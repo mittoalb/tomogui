@@ -18,8 +18,9 @@ import time
 from urllib.parse import urlparse
 
 from PyQt5.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, pyqtSignal
+from PyQt5.QtGui import QTextDocument
 from PyQt5.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                             QTextEdit, QWidget)
+                             QTextEdit, QVBoxLayout, QWidget)
 
 ARGO_SETTINGS = os.path.expanduser("~/.pystream/agent_settings.json")
 DEFAULT_MODEL = os.environ.get("TOMOGUI_CLAUDE_MODEL", "Claude Opus 5.5")
@@ -244,16 +245,26 @@ class ClaudePanel(QObject):
         self._buf = ""
         self._session_id = None
         self._route = None  # (proxy_url, note) — decided once per conversation
-        self._lines = []    # (text, color, bold), kept so a theme switch can re-render
+        self._lines = []    # (kind, text, color, bold), kept so a theme switch can re-render
         self._last_state = None
+        self._scratch = None
+        self._t_wall = 0.0
 
         self.view = QTextEdit()
         self.view.setReadOnly(True)
 
         self.bar = QWidget()
-        row = QHBoxLayout(self.bar)
-        row.setContentsMargins(0, 0, 0, 0)
+        outer = QVBoxLayout(self.bar)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(2)
+        row = QHBoxLayout()
         row.setSpacing(4)
+        outer.addLayout(row)
+        # Latest line of the log Claude's current command is writing (tomocupy
+        # progress), read straight from the scratch folder — no tokens spent.
+        self.live = QLabel("")
+        self.live.setVisible(False)
+        outer.addWidget(self.live)
         self.input = QLineEdit()
         self.input.setPlaceholderText(
             "Ask Claude — e.g. \"reconstruct the selected dataset and optimise the parameters\"")
@@ -296,21 +307,65 @@ class ClaudePanel(QObject):
         fg = self._fg()
         self.view.setStyleSheet(f"QTextEdit {{ font-size: 11pt; color: {fg}; }}")
         self.input.setStyleSheet(f"QLineEdit {{ font-size: 10.5pt; color: {fg}; }}")
+        self.live.setStyleSheet(f"QLabel {{ font-family: monospace; font-size: 9.5pt; color: {fg}; }}")
         self._status_style(self._timer.isActive())
         self.view.clear()
         for line in self._lines:
             self.view.append(self._html(*line))
 
     # ----- transcript helpers -----
-    def _html(self, text, color, bold):
-        body = html.escape(text).replace("\n", "<br>")
+    def _html(self, kind, text, color, bold):
+        c = color or self._fg()
+        if kind == "md":
+            doc = QTextDocument()
+            doc.setMarkdown(text)
+            m = re.search(r"<body[^>]*>(.*)</body>", doc.toHtml(), re.DOTALL)
+            return f'<div style="color:{c};">{m.group(1) if m else html.escape(text)}</div>'
+        body = html.escape(text)
+        if kind == "code":
+            return (f'<pre style="font-family:monospace; font-size:9.5pt; color:{c}; '
+                    f'margin-left:14px;">{body}</pre>')
+        body = body.replace("\n", "<br>")
         if bold:
             body = f"<b>{body}</b>"
-        return f'<span style="color:{color or self._fg()};">{body}</span>'
+        return f'<span style="color:{c};">{body}</span>'
 
-    def _say(self, text, color=None, bold=False):
-        self._lines.append((text, color, bold))
-        self.view.append(self._html(text, color, bold))
+    def _say(self, text, color=None, bold=False, kind="text"):
+        self._lines.append((kind, text, color, bold))
+        self.view.append(self._html(kind, text, color, bold))
+
+    @staticmethod
+    def _clip(text, max_lines, max_chars=2000, tail=False):
+        lines = text.rstrip().splitlines()
+        if len(lines) > max_lines:
+            hidden = len(lines) - max_lines
+            lines = ([f"… ({hidden} earlier lines)"] + lines[-max_lines:] if tail
+                     else lines[:max_lines] + [f"… ({hidden} more lines)"])
+        out = "\n".join(lines)
+        return out if len(out) <= max_chars else (out[-max_chars:] if tail else out[:max_chars] + " …")
+
+    def _latest_log_line(self):
+        """Last line of the most recently written log in the scratch folder
+        during this run, or None."""
+        newest, mtime = None, self._t_wall
+        try:
+            for root, _dirs, files in os.walk(self._scratch or ""):
+                for name in files:
+                    if name.endswith((".log", ".txt")):
+                        p = os.path.join(root, name)
+                        m = os.path.getmtime(p)
+                        if m >= mtime:
+                            newest, mtime = p, m
+            if not newest:
+                return None
+            with open(newest, "rb") as fh:
+                fh.seek(max(0, os.path.getsize(newest) - 4096))
+                tail = fh.read().decode(errors="ignore")
+        except OSError:
+            return None
+        tail = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", tail)
+        lines = [l.strip() for l in re.split(r"[\r\n]+", tail) if l.strip()]
+        return f"{os.path.basename(newest)}: {lines[-1]}" if lines else None
 
     def _elapsed(self):
         s = int(time.monotonic() - self._t0)
@@ -318,6 +373,10 @@ class ClaudePanel(QObject):
 
     def _tick(self):
         self.status.setText(f"● {self._elapsed()} · {self._activity}")
+        line = self._latest_log_line() if self._activity.startswith("running") else None
+        self.live.setVisible(bool(line))
+        if line:
+            self.live.setText("↳ " + (line if len(line) <= 160 else line[:157] + "…"))
 
     def _set_activity(self, text):
         self._activity = text
@@ -410,6 +469,8 @@ class ClaudePanel(QObject):
         self.send_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self._t0 = time.monotonic()
+        self._t_wall = time.time()
+        self._scratch = scratch
         self._status_style(True)
         self._set_activity("starting")
         self._timer.start()
@@ -432,16 +493,31 @@ class ClaudePanel(QObject):
         elif kind == "assistant":
             for block in ev.get("message", {}).get("content", []):
                 if block.get("type") == "text" and block.get("text", "").strip():
-                    self._say(_TOMOGUI_BLOCK.sub("", block["text"]).strip())
+                    self._say(_TOMOGUI_BLOCK.sub("", block["text"]).strip(), kind="md")
                     self._set_activity("thinking")
                 elif block.get("type") == "tool_use":
+                    name = block.get("name")
                     inp = block.get("input", {})
-                    detail = inp.get("command") or inp.get("file_path") or inp.get("pattern") or ""
-                    self._say(f"⚙ {block.get('name')}: {str(detail)[:200]}")
-                    first = str(detail).split()[0] if str(detail).split() else ""
-                    self._set_activity(f"running {block.get('name')}"
+                    detail = str(inp.get("command") or inp.get("file_path") or "")
+                    why = inp.get("description")
+                    self._say(f"⚙ {name}" + (f" — {why}" if why else ""), bold=True)
+                    if detail:
+                        self._say(self._clip(detail, 12), kind="code")
+                    first = next((t for t in detail.split() if "=" not in t), "")
+                    self._set_activity(f"running {name}"
                                        + (f" ({os.path.basename(first)})" if first else ""))
         elif kind == "user":
+            for block in ev.get("message", {}).get("content", []):
+                if not (isinstance(block, dict) and block.get("type") == "tool_result"):
+                    continue
+                content = block.get("content")
+                if isinstance(content, list):
+                    content = "\n".join(
+                        c.get("text", "") if c.get("type") == "text" else "[image]"
+                        for c in content if isinstance(c, dict))
+                content = (content or "").strip() or "(no output)"
+                self._say(self._clip(content, 12, tail=True), "red" if block.get("is_error") else None,
+                          kind="code")
             self._set_activity("thinking")
         elif kind == "result":
             self._session_id = ev.get("session_id") or self._session_id
@@ -461,6 +537,7 @@ class ClaudePanel(QObject):
     def _on_finished(self, code, _status):
         self._on_stdout()
         self._timer.stop()
+        self.live.setVisible(False)
         self._status_style(False)
         self.status.setText(f"{'done' if code == 0 else 'stopped / failed'} in {self._elapsed()}")
         if code != 0:
