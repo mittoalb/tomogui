@@ -1,4 +1,4 @@
-import os, glob, json
+import os, glob, json, shutil
 
 # HDF5 file locking on NFS is broken (returns EAGAIN even when nothing holds
 # the file). Disable it globally in this process AND its subprocesses BEFORE
@@ -67,6 +67,8 @@ from .theme_manager import ThemeManager
 from .chatbot import ChatBotDialog
 from .hdf5_viewer import HDF5ImageDividerDialog
 from .batch_progress_window import ProgressWindow, JobQueueWindow
+from .headless import detect_blocked_views, format_blocked_views
+from .claude_panel import ClaudePanel
 
 
 class SyncWatcher(QThread):
@@ -230,6 +232,26 @@ class MachineSettingsDialog(QDialog):
         return config
 
 
+class BlockedViewsWorker(QThread):
+    """Runs detect_blocked_views over a list of files off the GUI thread —
+    each scan means reading a row band from every projection, which takes
+    seconds per file over NFS."""
+    file_done = pyqtSignal(str, dict)
+    file_failed = pyqtSignal(str, str)
+
+    def __init__(self, files, threshold, parent=None):
+        super().__init__(parent)
+        self.files = files
+        self.threshold = threshold
+
+    def run(self):
+        for path in self.files:
+            try:
+                self.file_done.emit(path, detect_blocked_views(path, self.threshold))
+            except Exception as e:
+                self.file_failed.emit(path, str(e))
+
+
 class TomoGUI(QWidget):
     def __init__(self):
         super().__init__()
@@ -278,6 +300,9 @@ class TomoGUI(QWidget):
         self._running_full_file = None  # track which file is under local full recon
         self.cor_path = None
         self._recon_params_data = None  # per-dataset params cache; None = needs reload
+        self._blocked_views = {}  # normpath(h5) -> tomocupy --blocked-views value
+        self._blocked_last_auto = None  # last value auto-filled into the Geometry field
+        self._blocked_worker = None
         self._batch_active = False      # while True, per-scan param load/save is suppressed
         self._sync_watcher = None       # SyncWatcher thread
         self._sync_queue = []
@@ -733,6 +758,31 @@ class TomoGUI(QWidget):
                                 "re-running AI Reco from scratch.")
         clear_cor_btn.clicked.connect(self._clear_selected_cors)
         batch_ops.addWidget(clear_cor_btn)
+        self.blocked_btn = QPushButton("Blocked Views")
+        self.blocked_btn.setStyleSheet("QPushButton { font-size: 10.5pt; color: #00838f; }")
+        self.blocked_btn.setToolTip(
+            "Scan the projections of the checked files (or the highlighted "
+            "one) and exclude noise-only (blocked) views: a projection is "
+            "dropped when its sum falls below the threshold × the median "
+            "projection sum. The highlighted dataset's range is ticked into "
+            "--blocked-views on the Geometry tab; every Try/Full/batch run "
+            "uses each dataset's own range. A value typed by hand in that "
+            "field overrides detection for all datasets."
+        )
+        self.blocked_btn.clicked.connect(self._find_blocked_views)
+        batch_ops.addWidget(self.blocked_btn)
+        self.blocked_thr = QDoubleSpinBox()
+        self.blocked_thr.setRange(0.01, 0.99)
+        self.blocked_thr.setDecimals(2)
+        self.blocked_thr.setSingleStep(0.05)
+        self.blocked_thr.setValue(0.20)
+        self.blocked_thr.setPrefix("< ")
+        self.blocked_thr.setFixedWidth(68)
+        self.blocked_thr.setToolTip(
+            "Blocked-view threshold: a projection whose dark-subtracted sum "
+            "is below this fraction of the median projection sum is excluded."
+        )
+        batch_ops.addWidget(self.blocked_thr)
         batch_ops.addWidget(QLabel("max Δ:"))
         self.cor_outlier_max = QDoubleSpinBox()
         self.cor_outlier_max.setRange(1.0, 1000.0)
@@ -768,14 +818,24 @@ class TomoGUI(QWidget):
         delete_sel_btn.clicked.connect(self._delete_selected_files)
         batch_ops.addWidget(delete_sel_btn)
         main_tab.addLayout(batch_ops)
-        #Row 6: log
+        #Row 6: log + Claude (tabs share the space), Claude input bar below
         log_box = QVBoxLayout()
         self.log_output = QTextEdit()
         self.log_output.setReadOnly(True)
         self.log_output.setStyleSheet("QTextEdit { font-size: 11pt; }")
-        self.log_output.append("Start tomoGUI")     
-        self.log_output.setFixedHeight(200)  # Set a fixed height
-        log_box.addWidget(self.log_output)
+        self.log_output.append("Start tomoGUI")
+        self.claude = ClaudePanel(
+            self._claude_context,
+            lambda: self.theme_manager.get_current_theme() == 'dark', self)
+        self.claude.params_suggested.connect(self._apply_claude_spec)
+        self.log_tabs = QTabWidget()
+        self.log_tabs.addTab(self.log_output, "Log")
+        self.log_tabs.addTab(self.claude.view, "Claude")
+        self.log_tabs.setFixedHeight(220)
+        self.claude.send_btn.clicked.connect(lambda: self.log_tabs.setCurrentWidget(self.claude.view))
+        self.claude.input.returnPressed.connect(lambda: self.log_tabs.setCurrentWidget(self.claude.view))
+        log_box.addWidget(self.log_tabs)
+        log_box.addWidget(self.claude.bar)
         main_tab.addLayout(log_box)
 
         # Sync Acquisition button (bottom of left panel)
@@ -1343,6 +1403,15 @@ class TomoGUI(QWidget):
             out.append(a)
         return out
 
+    @staticmethod
+    def _cmd_exe(cmd):
+        """Executable name of ``cmd``, skipping any "env VAR=…" prefix."""
+        for tok in cmd:
+            if tok.startswith("-") or "=" in tok or tok == "env":
+                continue
+            return os.path.basename(tok)
+        return None
+
     def _inject_recon_folder(self, cmd, proj_file=None):
         """Append ``--out-path-name <per-dataset path>`` to every tomocupy
         invocation so new recons land in the Recon Folder bar's location.
@@ -1363,18 +1432,7 @@ class TomoGUI(QWidget):
         No-op for non-tomocupy commands (tomolog, tomolog-help) so the
         tomolog CLI isn't passed a flag it doesn't understand.
         """
-        if not cmd or not isinstance(cmd, list):
-            return cmd
-        # Resolve the executable name after any "env …" prefix wrappers.
-        exe = None
-        for tok in cmd:
-            if tok.startswith("-") or "=" in tok:
-                continue
-            if tok == "env":
-                continue
-            exe = os.path.basename(tok)
-            break
-        if exe != "tomocupy":
+        if not cmd or not isinstance(cmd, list) or self._cmd_exe(cmd) != "tomocupy":
             return cmd
         folder = self._recon_folder() if hasattr(self, '_recon_folder') else ""
         if not folder:
@@ -3239,6 +3297,7 @@ class TomoGUI(QWidget):
         self.batch_file_main_list = []
         self.batch_last_clicked_row = None
         self._recon_params_data = None  # force reload for new folder
+        self._blocked_views = self._load_blocked_views(table_folder)
 
         # Load COR data from JSON or CSV (CSV takes priority if both exist)
         self.cor_data, fns = self._load_cor_data(table_folder, h5_files)
@@ -3636,6 +3695,7 @@ class TomoGUI(QWidget):
         if proj_file in self._recon_params_data:
             self._apply_params_to_gui(self._recon_params_data[proj_file])
             self.log_output.append(f'Loaded params for {os.path.basename(proj_file)}')
+        self._sync_blocked_views_widget(proj_file)
 
     def _apply_series_tint(self):
         """Shade the filename cell (column 1) and the COR cell (column 2) with
@@ -4104,6 +4164,7 @@ class TomoGUI(QWidget):
         # VIEWING, not NEW recons. Needs proj_file to build the per-
         # dataset path tomocupy treats --out-path-name as.
         cmd = self._inject_recon_folder(cmd, proj_file=proj_file)
+        cmd = self._inject_blocked_views(cmd)
 
         scan_id = None
         if proj_file:
@@ -4252,6 +4313,23 @@ class TomoGUI(QWidget):
                 return row
         return None
 
+    def _try_cmd_from_gui(self, proj_file, cor):
+        """Try command built from the GUI tabs; ``cor=None`` means auto."""
+        cmd = ["tomocupy", self.recon_way_box.currentText(),
+               "--reconstruction-type", "try", "--file-name", proj_file]
+        if cor is None:
+            cmd += ["--rotation-axis-auto", "auto"]
+        else:
+            cmd += ["--rotation-axis-auto", "manual", "--rotation-axis", str(cor)]
+        cmd += self._gather_params_args()
+        cmd += self._gather_rings_args()
+        cmd += self._gather_bhard_args()
+        cmd += self._gather_phase_args()
+        cmd += self._gather_Geometry_args()
+        cmd += self._gather_Data_args()
+        cmd += self._gather_Performance_args()
+        return cmd
+
     def try_reconstruction(self):
         proj_file = self.highlight_scan
         if not proj_file:
@@ -4299,25 +4377,8 @@ class TomoGUI(QWidget):
                         "--rotation-axis", str(cor)]
         else:
             self.log_output.append('You are using params from GUI')
-            # Base command
-            cmd = ["tomocupy", str(recon_way), 
-                "--reconstruction-type", "try", 
-                "--file-name", proj_file]
-            if cor_method == "auto":
-                cmd += ["--rotation-axis-auto", "auto"]
-            else:
-                cmd += ["--rotation-axis-auto", "manual",
-                        "--rotation-axis", str(cor)]
+            cmd = self._try_cmd_from_gui(proj_file, None if cor_method == "auto" else cor)
 
-            # Append tabs selections
-            cmd += self._gather_params_args()
-            cmd += self._gather_rings_args()
-            cmd += self._gather_bhard_args()
-            cmd += self._gather_phase_args()
-            cmd += self._gather_Geometry_args()
-            cmd += self._gather_Data_args()                        
-            cmd += self._gather_Performance_args()
-                                
         code = self.run_command_live(cmd, proj_file=proj_file, job_label="Try recon", wait=True, cuda_devices=gpu)
         try:
             if code == 0:
@@ -4988,6 +5049,10 @@ class TomoGUI(QWidget):
         Returns:
             List of command arguments, potentially wrapped in SSH
         """
+        # Batch commands don't go through run_command_live, so the
+        # per-dataset flags are injected here.
+        cmd = self._inject_recon_folder(cmd, proj_file=self._cmd_value(cmd, "--file-name"))
+        cmd = self._inject_blocked_views(cmd)
         if machine == "Local":
             return cmd
 
@@ -5005,7 +5070,10 @@ class TomoGUI(QWidget):
 
         # Build command with conda activation.
         # Properly quote arguments for shell execution.
-        remote_cmd = " ".join([f'"{str(arg)}"' if " " in str(arg) else str(arg) for arg in cmd])
+        # Brackets are quoted too: bash would treat [[...]] (--blocked-views)
+        # as a glob pattern.
+        remote_cmd = " ".join([f'"{a}"' if (" " in a or "[" in a) else a
+                               for a in map(str, cmd)])
 
         # Wrap command with conda activation.
         full_cmd = f"bash -l -c 'source ~/.bashrc && conda activate {conda_env} && {remote_cmd}'"
@@ -6946,6 +7014,146 @@ class TomoGUI(QWidget):
             f'selected row(s) and persisted to rot_cen.json.</span>'
         )
 
+    # ===== BLOCKED VIEWS =====
+
+    def _blocked_views_json(self, data_folder):
+        return os.path.join(data_folder, "blocked_views.json")
+
+    def _load_blocked_views(self, data_folder):
+        path = self._blocked_views_json(data_folder)
+        if not os.path.exists(path):
+            return {}
+        try:
+            with open(path) as fh:
+                return {os.path.normpath(k): v for k, v in json.load(fh).items()}
+        except (OSError, ValueError) as e:
+            self.log_output.append(
+              f'<span style="color:orange;">Could not load blocked_views.json: {e}</span>')
+            return {}
+
+    def _save_blocked_views(self):
+        data_folder = self.data_path.text().strip()
+        if not data_folder:
+            return
+        try:
+            with open(self._blocked_views_json(data_folder), "w") as fh:
+                json.dump(self._blocked_views, fh, indent=2)
+        except OSError as e:
+            self.log_output.append(
+              f'<span style="color:orange;">Could not save blocked_views.json '
+              f'({e}) — ranges apply for this session only.</span>')
+
+    def _find_blocked_views(self):
+        if self._blocked_worker is not None and self._blocked_worker.isRunning():
+            return
+        data_folder = self.data_path.text().strip()
+        files = []
+        for fi in self.batch_file_main_list:
+            if fi['checkbox'].isChecked():
+                fp = (fi.get('path') or fi.get('file')
+                      or (os.path.join(data_folder, fi['filename'])
+                          if fi.get('filename') else None))
+                if fp:
+                    files.append(fp)
+        if not files and self.highlight_scan:
+            files = [self.highlight_scan]
+        if not files:
+            QMessageBox.warning(self, "Warning", "No files selected.")
+            return
+
+        thr = self.blocked_thr.value()
+        self.log_output.append(
+          f'<span style="color:#00838f;">Scanning {len(files)} file(s) for blocked '
+          f'views (sum &lt; {thr:g} × median)…</span>')
+        self.blocked_btn.setEnabled(False)
+        self._blocked_worker = BlockedViewsWorker(files, thr, self)
+        self._blocked_worker.file_done.connect(self._on_blocked_views_done)
+        self._blocked_worker.file_failed.connect(
+            lambda p, msg: self.log_output.append(
+              f'<span style="color:red;">Blocked views: {os.path.basename(p)} failed: {msg}</span>'))
+        self._blocked_worker.finished.connect(self._on_blocked_views_finished)
+        self._blocked_worker.start()
+
+    def _on_blocked_views_done(self, path, result):
+        key = os.path.normpath(path)
+        base = os.path.basename(path)
+        ranges = result["ranges"]
+        if not ranges:
+            self._blocked_views.pop(key, None)
+            self.log_output.append(f'Blocked views: {base} — none found.')
+            return
+        if sum(end - st for st, end in ranges) >= np.pi * 0.999:
+            self.log_output.append(
+              f'<span style="color:red;">Blocked views: {base} — '
+              f'{len(result["blocked"])}/{result["nproj"]} projections look blocked, '
+              f'which covers the whole 180°; not applied (check the threshold).</span>')
+            return
+        value = format_blocked_views(ranges)
+        self._blocked_views[key] = value
+        self.log_output.append(
+          f'<span style="color:#00838f;">Blocked views: {base} — '
+          f'{len(result["blocked"])}/{result["nproj"]} projections excluded, '
+          f'--blocked-views {value}</span>')
+        if result["span"] > np.pi * 1.05:
+            self.log_output.append(
+              '<span style="color:#888;">  note: tomocupy applies blocked ranges '
+              'modulo 180°, so the opposite views (θ+180°) are excluded too.</span>')
+
+    def _on_blocked_views_finished(self):
+        self.blocked_btn.setEnabled(True)
+        self._save_blocked_views()
+        self._sync_blocked_views_widget(self.highlight_scan)
+
+    def _blocked_auto_values(self):
+        """Values that came from detection rather than being typed by the
+        user — the Geometry field holding one of these is auto-filled."""
+        vals = set(self._blocked_views.values())
+        if self._blocked_last_auto:
+            vals.add(self._blocked_last_auto)
+        return vals
+
+    def _sync_blocked_views_widget(self, path):
+        """Mirror the highlighted dataset's detected range into the Geometry
+        tab's --blocked-views field (ticked). A value the user typed there is
+        left alone."""
+        entry = getattr(self, 'Geometry_widgets', {}).get('--blocked-views')
+        if not entry or not path:
+            return
+        _kind, w, cb, _default = entry
+        value = self._blocked_views.get(os.path.normpath(path))
+        if value:
+            if cb is not None:
+                cb.setChecked(True)
+            w.setText(value)
+            self._blocked_last_auto = value
+        elif w.text().strip() in self._blocked_auto_values():
+            # Field shows another dataset's detected range — clear it.
+            if cb is not None:
+                cb.setChecked(False)
+            w.clear()
+
+    def _cmd_value(self, cmd, flag):
+        for i, tok in enumerate(cmd[:-1]):
+            if tok == flag:
+                return cmd[i + 1]
+        return None
+
+    def _inject_blocked_views(self, cmd):
+        """Give the command its dataset's detected --blocked-views. If the
+        Geometry field is ticked with an auto-filled value (the highlighted
+        dataset's range), it is swapped for this dataset's own range; a value
+        the user typed there is kept for every dataset."""
+        if not cmd or self._cmd_exe(cmd) != "tomocupy":
+            return cmd
+        existing = self._cmd_value(cmd, "--blocked-views")
+        if existing is not None:
+            if existing not in self._blocked_auto_values():
+                return cmd
+            cmd = self._strip_flag(cmd, "--blocked-views")
+        fn = self._cmd_value(cmd, "--file-name")
+        value = self._blocked_views.get(os.path.normpath(fn)) if fn else None
+        return cmd + ["--blocked-views", value] if value else cmd
+
     def _cam_rot_estimate(self):
         """Estimate camera rotation angle of the highlighted file.
         Runs Try + AI-infer at nsino=0.1 and nsino=0.9 and computes
@@ -8584,6 +8792,8 @@ class TomoGUI(QWidget):
 
     def _on_theme_changed(self, theme_name):
         """Callback when theme changes - update UI elements"""
+        if hasattr(self, 'claude'):
+            self.claude.apply_theme()
         # Update theme toggle button icon
         if theme_name == 'bright':
             self.theme_toggle_btn.setText("")
@@ -8658,6 +8868,170 @@ class TomoGUI(QWidget):
             self._save_machine_config(self.machine_config)
             self._populate_machine_list()  # Refresh the dropdown
             self.log_output.append('<span style="color:green;">Machine settings saved</span>')
+
+    # ===== CLAUDE CODE PANEL =====
+
+    def _claude_scratch_dir(self):
+        """Where Claude writes test reconstructions: <recon>/claude_scratch,
+        or ~/.tomogui/claude_scratch when the recon folder isn't writable."""
+        recon = self._recon_folder()
+        for d in ([os.path.join(recon, "claude_scratch")] if recon else []) + \
+                 [os.path.expanduser("~/.tomogui/claude_scratch")]:
+            try:
+                os.makedirs(d, exist_ok=True)
+                return d
+            except OSError:
+                continue
+        return os.path.expanduser("~")
+
+    def _save_view_png(self, path):
+        """Write the image currently in the viewer (with its contrast) as a
+        PNG of at most 512 px (image tokens scale with pixel count)."""
+        img = getattr(self, "_current_img", None)
+        if img is None:
+            return False
+        a = np.asarray(img, dtype=np.float32)
+        step = max(1, int(np.ceil(max(a.shape) / 512)))
+        a = a[::step, ::step]
+        lo = self.vmin if self.vmin is not None else float(np.percentile(a, 1))
+        hi = self.vmax if self.vmax is not None else float(np.percentile(a, 99))
+        a = np.clip((a - lo) / max(hi - lo, 1e-12), 0, 1)
+        Image.fromarray((a * 255).astype(np.uint8)).save(path)
+        return True
+
+    def _claude_context(self, fresh):
+        """State block for Claude, the GUI log lines added since the last
+        message (the last few for a new conversation), Claude's working
+        directory and the directories it may read."""
+        import shlex
+        data_folder = self.data_path.text().strip()
+        recon = self._recon_folder()
+        scratch = self._claude_scratch_dir()
+        lines = ["[TomoGUI state]",
+                 f"data folder: {data_folder or '(none)'}",
+                 f"recon folder: {recon or '(none)'}",
+                 f"scratch folder (write test output here): {scratch}",
+                 f"GPU for Try: CUDA_VISIBLE_DEVICES={self.cuda_box_try.value()}"]
+
+        tomocupy = shutil.which("tomocupy")
+        machine = self.batch_machine_box.currentText()
+        if tomocupy:
+            lines.append(f"tomocupy: {tomocupy}")
+        elif machine == "Local":
+            lines.append("tomocupy: not found on PATH (the tomogui conda env provides it)")
+        else:
+            cfg = self.machine_config.get(machine, {})
+            lines.append(f"tomocupy: not on PATH here; the GUI's batch machine is {machine} "
+                         f"(ssh {cfg.get('username', '')}@{cfg.get('hostname', machine)}, "
+                         f"conda env {cfg.get('conda_env', '?')})")
+
+        path = self.highlight_scan
+        if path:
+            row = next((fi for fi in self.batch_file_main_list if fi.get('path') == path), None)
+            row_cor = ""
+            try:
+                row_cor = row['cor_input'].text().strip() if row else ""
+            except (KeyError, RuntimeError):
+                pass
+            lines.append(f"highlighted dataset: {path}")
+            lines.append(f"  COR in table: {row_cor or '(none)'}; COR in Try field: "
+                         f"{self.cor_input.text().strip() or '(none)'} "
+                         f"({self.cor_method_box.currentText()})")
+            bv = self._blocked_views.get(os.path.normpath(path))
+            if bv:
+                lines.append(f"  detected blocked views: {bv}")
+            cor = None
+            for txt in (self.cor_input.text().strip(), row_cor):
+                try:
+                    cor = float(txt)
+                    break
+                except ValueError:
+                    continue
+            cmd = self._try_cmd_from_gui(path, cor)
+            cmd = self._inject_blocked_views(self._inject_recon_folder(cmd, proj_file=path))
+            lines.append("Try command with the current GUI parameters:")
+            lines.append("  " + shlex.join(cmd))
+        else:
+            lines.append("highlighted dataset: (none)")
+
+        checked = [os.path.basename(fi.get('path') or fi.get('filename', ''))
+                   for fi in self.batch_file_main_list if fi['checkbox'].isChecked()]
+        if checked:
+            more = f" … (+{len(checked) - 30})" if len(checked) > 30 else ""
+            lines.append(f"checked datasets ({len(checked)}): {', '.join(checked[:30])}{more}")
+
+        view_png = os.path.join(scratch, "current_view.png")
+        try:
+            if self._save_view_png(view_png):
+                lines.append(f"current view: {view_png} ({self.filename_label.text() or 'image'})")
+        except (OSError, ValueError):
+            pass
+
+        lines.append("[/TomoGUI state]")
+
+        log = self.log_output.toPlainText().splitlines()
+        mark = getattr(self, "_claude_log_mark", 0)
+        new = log[-8:] if fresh or mark > len(log) else log[mark:][-15:]
+        self._claude_log_mark = len(log)
+        return "\n".join(lines), "\n".join("  " + l for l in new), scratch, [data_folder, recon]
+
+    def _apply_claude_spec(self, spec):
+        """Apply a ``tomogui`` block from Claude: set/untick flags, set the
+        COR, optionally start a reconstruction."""
+        say = lambda msg, color="#6a1b9a": self.log_output.append(
+            f'<span style="color:{color};">Claude: {msg}</span>')
+        dicts = [self.param_widgets, self.rings_widgets, self.bhard_widgets,
+                 self.phase_widgets, self.Geometry_widgets, self.data_widgets,
+                 self.perf_widgets]
+        for flag, value in (spec.get("set") or {}).items():
+            entry = next((d[flag] for d in dicts if flag in d), None)
+            if entry is None:
+                say(f"{flag} is not a GUI parameter — ignored", "orange")
+                continue
+            kind, w, cb, _default = entry
+            was = self._get_widget_value(kind, w) if (cb is None or cb.isChecked()) else "(off)"
+            if value is None:
+                if cb is not None:
+                    cb.setChecked(False)
+                say(f"{flag}: {was} → (off)")
+                continue
+            if cb is not None:
+                cb.setChecked(True)
+            self._set_widget_value(kind, w, value)
+            now = self._get_widget_value(kind, w)
+            if kind == "combo" and str(now) != str(value):
+                say(f"{flag}: '{value}' is not one of the GUI's choices — left at {now}", "orange")
+            else:
+                say(f"{flag}: {was} → {now}")
+
+        cor = spec.get("cor")
+        path = self.highlight_scan
+        if cor is not None:
+            try:
+                cor = float(cor)
+            except (TypeError, ValueError):
+                say(f"invalid COR {cor!r}", "red")
+                cor = None
+        if cor is not None and path:
+            txt = f"{cor:g}"
+            self.cor_input.setText(txt)
+            self.cor_method_box.setCurrentText("manual")
+            self.cor_full_method.setCurrentText("manual")
+            row = next((fi for fi in self.batch_file_main_list if fi.get('path') == path), None)
+            if row is not None:
+                try:
+                    row['cor_input'].setText(txt)
+                except (KeyError, RuntimeError):
+                    pass
+            self.cor_data[path] = txt
+            self._save_cor_data(self.data_path.text().strip(), self.cor_data)
+            say(f"COR for {os.path.basename(path)} → {txt}")
+
+        run = spec.get("run")
+        if run == "try":
+            self.try_reconstruction()
+        elif run == "full" and path:
+            self.full_reconstruction(explicit_file=path, explicit_cor=cor)
 
     def _open_chatbot(self):
         """Open the Claude-powered chatbot dialog (or raise it if already open)."""

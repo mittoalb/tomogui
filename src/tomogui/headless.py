@@ -251,6 +251,83 @@ def middle_of_width(proj_file: str) -> float | None:
     return float(shape[2]) / 2.0
 
 
+def _fold_ranges_mod_pi(ranges: list[tuple[float, float]]) -> list[list[float]]:
+    """Express angle ranges (radians) the way tomocupy's --blocked-views
+    filter reads them. tomocupy blocks theta when
+    ``theta % pi >= st and (theta - st) % pi <= end - st``, so ``st`` must
+    lie in [0, pi) and a range crossing pi has to be split in two."""
+    folded = []
+    for st, end in ranges:
+        width = end - st
+        st_m = st % np.pi
+        if st_m + width <= np.pi:
+            folded.append([st_m, st_m + width])
+        else:
+            folded.append([st_m, np.pi])
+            folded.append([0.0, st_m + width - np.pi])
+    folded.sort()
+    merged: list[list[float]] = []
+    for st, end in folded:
+        if merged and st <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([st, end])
+    return merged
+
+
+def detect_blocked_views(proj_file: str, threshold: float = 0.2,
+                         band_rows: int = 64) -> dict:
+    """Find projections where the beam was blocked (noise only).
+
+    Each projection's dark-subtracted sum over a central row band is
+    compared to the median sum; projections below ``threshold`` × median
+    are blocked. Contiguous blocked projections become angle ranges padded
+    by half an angular step, folded into tomocupy's mod-pi convention.
+
+    Returns a dict with ``nproj``, ``blocked`` (projection indices),
+    ``ranges`` (tomocupy-ready ``[[st, end], ...]`` in radians, empty if
+    nothing is blocked) and ``span`` (scanned angular range, radians).
+    """
+    with h5py.File(proj_file, 'r', locking=False) as f:
+        data = f['/exchange/data']
+        nproj, nz, nx = data.shape
+        half = max(1, min(band_rows // 2, nz // 4))
+        r0, r1 = nz // 2 - half, nz // 2 + half
+        dark = 0.0
+        if '/exchange/data_dark' in f and f['/exchange/data_dark'].shape[0] > 0:
+            dark = float(f['/exchange/data_dark'][:, r0:r1, :]
+                         .astype(np.float64).mean())
+        sums = np.empty(nproj, dtype=np.float64)
+        for i in range(0, nproj, 64):
+            sums[i:i + 64] = data[i:i + 64, r0:r1, :].astype(np.float64).sum(axis=(1, 2))
+        sums -= dark * (r1 - r0) * nx
+        # Same fallback tomocupy uses when the file has no theta.
+        if '/exchange/theta' in f:
+            theta = f['/exchange/theta'][:].astype(np.float64) / 180 * np.pi
+        else:
+            theta = np.linspace(0, np.pi, nproj)
+
+    median = float(np.median(sums))
+    blocked = np.flatnonzero(sums < threshold * median) if median > 0 else np.array([], int)
+    span = float(theta.max() - theta.min()) if nproj > 1 else 0.0
+    if blocked.size == 0:
+        return {"nproj": nproj, "blocked": [], "ranges": [], "span": span}
+
+    step = float(np.median(np.abs(np.diff(theta)))) if nproj > 1 else 0.0
+    runs = np.split(blocked, np.flatnonzero(np.diff(blocked) > 1) + 1)
+    raw = []
+    for run in runs:
+        t = theta[run]
+        raw.append((float(t.min()) - step / 2, float(t.max()) + step / 2))
+    return {"nproj": nproj, "blocked": blocked.tolist(),
+            "ranges": _fold_ranges_mod_pi(raw), "span": span}
+
+
+def format_blocked_views(ranges: list[list[float]]) -> str:
+    """tomocupy --blocked-views value; no spaces so it survives shell joins."""
+    return "[" + ",".join(f"[{st:.5f},{end:.5f}]" for st, end in ranges) + "]"
+
+
 # ---------------------------------------------------------------------------
 # Command builders
 # ---------------------------------------------------------------------------
