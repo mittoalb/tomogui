@@ -1183,7 +1183,10 @@ class TomoGUI(QWidget):
         row1 = QHBoxLayout()
         row1.addWidget(QLabel("Beamline"))
         self.beamline_box = QComboBox()
-        self.beamline_box.addItems(["2-bm", "7-bm", "32-id"])
+        self.beamline_box.addItems(["auto", "2-bm", "7-bm", "32-id"])
+        self.beamline_box.setToolTip(
+            "Slide layout for tomolog. 'auto' reads the beamline from each scan's "
+            "metadata (/measurement/instrument/source/beamline).")
         row1.addWidget(self.beamline_box)
 
         row1.addWidget(QLabel("Scan"))
@@ -4840,7 +4843,6 @@ class TomoGUI(QWidget):
         contrast is computed from the reconstruction — that lets mass /
         sync uploads adapt contrast automatically. Any value typed by
         the user overrides the auto-contrast for that bound."""
-        beamline = self.beamline_box.currentText()
         cloud = self.cloud_box.currentText()
         url = self.url_input.text().strip()
         x = self.x_input.text().strip()
@@ -4869,7 +4871,7 @@ class TomoGUI(QWidget):
 
         cmd = [
             "tomolog", "run",
-            "--beamline", beamline,
+            "--beamline", self._tomolog_beamline(filepath),
             "--file-name", filepath,
             "--cloud", cloud,
             "--presentation-url", url,
@@ -6143,6 +6145,22 @@ class TomoGUI(QWidget):
         note = self.note_input.text().strip()
         return f'"{note}"' if note else None
 
+    def _tomolog_beamline(self, h5_path):
+        """tomolog --beamline for one scan: the dropdown value, or with
+        'auto' the beamline recorded in the scan's metadata (32-id when it
+        can't be read — the beamline this GUI is used at)."""
+        choice = self.beamline_box.currentText()
+        if choice != "auto":
+            return choice
+        try:
+            with h5py.File(h5_path, "r", locking=False) as f:
+                raw = f["/measurement/instrument/source/beamline"][()]
+            raw = raw[0] if np.ndim(raw) else raw
+            name = (raw.decode(errors="ignore") if isinstance(raw, bytes) else str(raw)).strip().lower()
+        except (OSError, KeyError, IndexError, ValueError):
+            return "32-id"
+        return name if name in ("2-bm", "7-bm", "32-id") else "32-id"
+
     def _tomolog_save_format(self):
         """Collapse the Data tab's --save-format value (h5nolinks | h5 |
         h5sino | tiff) into tomolog's {tiff, h5} enum so tomolog reads the
@@ -6194,7 +6212,6 @@ class TomoGUI(QWidget):
         p.start("tomolog", ["run", "-h"])
 
     def run_tomolog(self):
-        beamline = self.beamline_box.currentText()
         cloud = self.cloud_box.currentText()
         url = self.url_input.text().strip()
         x = self.x_input.text().strip()
@@ -6259,7 +6276,7 @@ class TomoGUI(QWidget):
         for input_fn in flist:
             cmd = [
                 "tomolog", "run",
-                "--beamline", beamline,
+                "--beamline", self._tomolog_beamline(input_fn),
                 "--file-name", input_fn,
                 "--cloud", cloud,
                 "--presentation-url", url,
