@@ -3725,8 +3725,6 @@ class TomoGUI(QWidget):
             "cuda_try":        self.cuda_box_try.value(),
             "cuda_full":       self.cuda_full_box.value(),
             "use_conf":        self.use_conf_box.isChecked(),
-            "auto_rows":       self.auto_rows_box.isChecked(),
-            "auto_nsino":      self.auto_nsino_box.isChecked(),
             "config_try":      self.config_editor_try.toPlainText(),
             "config_full":     self.config_editor_full.toPlainText(),
         }
@@ -3757,8 +3755,6 @@ class TomoGUI(QWidget):
             self.cuda_box_try.setValue(int(params.get("cuda_try", 0)))
             self.cuda_full_box.setValue(int(params.get("cuda_full", 0)))
             self.use_conf_box.setChecked(bool(params.get("use_conf", False)))
-            self.auto_rows_box.setChecked(bool(params.get("auto_rows", False)))
-            self.auto_nsino_box.setChecked(bool(params.get("auto_nsino", False)))
             self.config_editor_try.setPlainText(params.get("config_try", ""))
             self.config_editor_full.setPlainText(params.get("config_full", ""))
             for tab_key, widget_dict in [
