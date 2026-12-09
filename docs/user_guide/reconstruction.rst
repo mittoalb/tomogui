@@ -108,8 +108,8 @@ Geometry tab; a value you type there yourself is used for every dataset.
 Auto nsino
 ----------
 
-Tick **Auto nsino** (on the Try row) to put the Try slice where the sample is
-instead of at mid-height. Before every try reconstruction — *Try*, *AI Reco*,
+**Auto nsino** (on the Try row, ticked by default) puts the Try slice where
+the sample is instead of at mid-height; untick it to use mid-height. Before every try reconstruction — *Try*, *AI Reco*,
 *Batch Try* and *Batch AI Reco* — the projections at 0 and 90 degrees are read
 with the first flat and dark, the sample is detected in each the same way as
 for Auto rows (holders entering from the side and faint material ignored),

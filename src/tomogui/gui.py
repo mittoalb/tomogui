@@ -486,6 +486,7 @@ class TomoGUI(QWidget):
         single_ops.addWidget(try_ai_btn)
         self.auto_nsino_box = QCheckBox("Auto nsino")
         self.auto_nsino_box.setStyleSheet("QCheckBox { font-size: 10.5pt; }")
+        self.auto_nsino_box.setChecked(True)   # on by default
         self.auto_nsino_box.setToolTip(
             "Put the Try slice where the sample is: before every try "
             "reconstruction (Try, AI Reco, Batch Try, Batch AI) the "
