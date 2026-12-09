@@ -24,6 +24,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -343,6 +344,429 @@ def detect_blocked_views(proj_file: str, threshold: float = 0.2,
 def format_blocked_views(ranges: list[list[float]]) -> str:
     """tomocupy --blocked-views value; no spaces so it survives shell joins."""
     return "[" + ",".join(f"[{st:.5f},{end:.5f}]" for st, end in ranges) + "]"
+
+
+# ---------------------------------------------------------------------------
+# Auto-crop of full reconstructions
+# ---------------------------------------------------------------------------
+#
+# A full reconstruction often holds far more air than sample. About 100
+# evenly spaced slices are read and block-averaged; dense material is found
+# by thresholding that coarse 3-D copy (holders and glue are less dense than
+# the sample), small connected specks are ignored, and the box around what
+# remains, plus a margin, is the crop. Cropping rewrites the volume and
+# replaces the original file; the offset into the original volume is
+# recorded. The std projections of the sampled volume are kept for display.
+
+CROP_OFFSET_ATTR = "crop_offset_zyx"
+CROP_ORIG_SHAPE_ATTR = "original_shape_zyx"
+
+
+def _recon_tiffs(path: str) -> list[str]:
+    return sorted(glob.glob(os.path.join(path, "*.tiff")) +
+                  glob.glob(os.path.join(path, "*.tif")))
+
+
+def recon_volume_info(path: str) -> dict:
+    """Shape, kind ('h5' / 'tiff') and dtype of a full reconstruction.
+    Raises ValueError for layouts auto-crop cannot rewrite (virtual H5
+    from --save-format h5links / h5sino, zarr)."""
+    if os.path.isdir(path):
+        if path.rstrip("/").endswith(".zarr"):
+            raise ValueError("zarr reconstructions are not supported")
+        tiffs = _recon_tiffs(path)
+        if not tiffs:
+            raise ValueError(f"no TIFF slices in {path}")
+        import tifffile
+        first = tifffile.imread(tiffs[0])
+        return {"kind": "tiff", "shape": (len(tiffs), *first.shape),
+                "dtype": first.dtype, "files": tiffs}
+    with h5py.File(path, "r", locking=False) as f:
+        d = f["/exchange/data"]
+        if d.is_virtual:
+            raise ValueError("virtual dataset (--save-format h5links / h5sino); "
+                             "save as h5 to auto-crop")
+        return {"kind": "h5", "shape": tuple(d.shape), "dtype": d.dtype,
+                "offset": tuple(d.attrs.get(CROP_OFFSET_ATTR, (0, 0, 0)))}
+
+
+def sample_recon_volume(path: str, n_slices: int = 96, block: int = 4) -> dict:
+    """Read about ``n_slices`` evenly spaced z-slices of a full
+    reconstruction, block-averaged ``block`` x ``block``. This is the only
+    I/O detection needs (about 100 slices, whatever the volume size). Only
+    the three std projections are kept, so re-tuning the box is instant."""
+    info = recon_volume_info(path)
+    nz, ny, nx = info["shape"]
+    stride = max(1, nz // n_slices)
+    zs = np.arange(0, nz, stride)
+    by, bx = ny // block, nx // block
+    small = np.empty((len(zs), by, bx), np.float32)
+
+    def _blk(a):
+        return a[:by * block, :bx * block].astype(np.float32).reshape(
+            by, block, bx, block).mean(axis=(1, 3))
+
+    if info["kind"] == "h5":
+        with h5py.File(path, "r", locking=False) as f:
+            d = f["/exchange/data"]
+            for i, z in enumerate(zs):
+                small[i] = _blk(d[z])
+    else:
+        import tifffile
+        for i, z in enumerate(zs):
+            small[i] = _blk(tifffile.imread(info["files"][z]))
+    # Coarse 3-D copy for detection (another 2x2 down, float16): ~30 MB for
+    # a 100 GB volume, so many files can be reviewed at once.
+    det = small[:, :by // 2 * 2, :bx // 2 * 2].reshape(
+        len(zs), by // 2, 2, bx // 2, 2).mean(axis=(2, 4)).astype(np.float16)
+    return {"path": path, "info": info, "stride": stride, "block": block,
+            "shape": info["shape"], "projections": _std_projections(small),
+            "det": det, "det_block": block * 2}
+
+
+def _std_projections(small: np.ndarray) -> dict:
+    """Std of the sampled volume along each axis, inside the reconstruction
+    circle (outside it the volume is zero or garbage). The full radius is
+    used: sample touching the rim must stay inside the box, and rim
+    artifacts can only make the box larger, never cut sample."""
+    import warnings
+    _, by, bx = small.shape
+    yy, xx = np.mgrid[:by, :bx]
+    cy, cx = (by - 1) / 2, (bx - 1) / 2
+    circle = (yy - cy) ** 2 + (xx - cx) ** 2 <= min(cy, cx) ** 2
+    s = np.where(circle[None], small, np.nan)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN lines
+        return {"yx": np.nanstd(s, axis=0), "zx": np.nanstd(s, axis=1),
+                "zy": np.nanstd(s, axis=2)}
+
+
+def crop_box_from_sample(sample: dict, threshold: float = 0.45,
+                         margin: int = 32, min_rel: float = 0.005,
+                         min_density: float = 0.0) -> dict:
+    """Bounding box of the sample from :func:`sample_recon_volume` output.
+
+    Works on the coarse 3-D copy, not on projections: in 3-D a small dense
+    particle is as bright per voxel as a large one, while sample holders,
+    capillary walls and glue are less dense.
+
+    ``threshold`` — a voxel is sample when its value exceeds
+    ``bg + threshold * (dense - bg)``, with ``bg`` the median and ``dense``
+    the 99.9th percentile inside the reconstruction circle. Raise it to
+    drop holders / support material, lower it to keep fainter material.
+    ``min_rel`` — connected objects smaller than this fraction of the
+    largest object are ignored (noise, specks). ``min_density`` (off by
+    default) — objects
+    whose mean value is below this fraction of the way from ``bg`` to
+    ``dense`` (holder pieces, glue) are ignored, except the largest object,
+    which is always kept so a particle touching its holder is never lost.
+    ``margin`` — voxels added on every side, plus one sampling step.
+
+    Returns ``{'box': {'z': (z0, z1), 'y': …, 'x': …}, 'shape', 'keep'
+    (kept fraction), 'objects' (number kept), 'empty' (volume is all
+    constant, e.g. a failed reconstruction), 'projections'}``. Box ends are
+    exclusive.
+    """
+    from scipy import ndimage as ndi
+    nz, ny, nx = sample["shape"]
+    full = {"z": (0, nz), "y": (0, ny), "x": (0, nx)}
+    det = sample["det"].astype(np.float32)
+    ns, by, bx = det.shape
+    yy, xx = np.mgrid[:by, :bx]
+    cy, cx = (by - 1) / 2, (bx - 1) / 2
+    circle = (yy - cy) ** 2 + (xx - cx) ** 2 <= min(cy, cx) ** 2
+    vals = det[:, circle]
+    out = {"box": full, "shape": (nz, ny, nx), "keep": 1.0, "objects": 0,
+           "empty": False, "projections": sample["projections"]}
+    if vals.size == 0 or float(vals.max()) == float(vals.min()):
+        out["empty"] = True
+        return out
+    bg, dense = np.percentile(vals, 50), np.percentile(vals, 99.9)
+    m = (det > bg + threshold * (dense - bg)) & circle[None]
+    lab, n = ndi.label(m)
+    if n == 0:
+        return out
+    sizes = ndi.sum(m, lab, np.arange(1, n + 1))
+    objs = ndi.find_objects(lab)
+    biggest = int(np.argmax(sizes))
+    means = (ndi.mean(det, lab, np.arange(1, n + 1)) - bg) / (dense - bg)
+    keep = [k for k in np.flatnonzero(sizes >= max(8, min_rel * sizes.max()))
+            if k == biggest or means[k] >= min_density]
+    lo = np.min([[objs[k][a].start for a in range(3)] for k in keep], axis=0)
+    hi = np.max([[objs[k][a].stop for a in range(3)] for k in keep], axis=0)
+    scale = (sample["stride"], sample["det_block"], sample["det_block"])
+    box = {}
+    for i, (ax, size) in enumerate(zip("zyx", (nz, ny, nx))):
+        box[ax] = (int(max(0, lo[i] * scale[i] - margin - scale[i])),
+                   int(min(size, hi[i] * scale[i] + margin + scale[i])))
+    out.update(box=box, objects=int(len(keep)),
+               keep=float(np.prod([box[a][1] - box[a][0] for a in "zyx"]) / (nz * ny * nx)))
+    return out
+
+
+def detect_crop(path: str, threshold: float = 0.45, margin: int = 32) -> dict:
+    """Sample ``path`` and return :func:`crop_box_from_sample` output."""
+    res = crop_box_from_sample(sample_recon_volume(path), threshold, margin)
+    res["path"] = path
+    return res
+
+
+def crop_is_noop(box: dict, shape) -> bool:
+    return all(box[a] == (0, n) for a, n in zip("zyx", shape))
+
+
+def apply_crop(path: str, box: dict, progress=None) -> tuple:
+    """Crop a full reconstruction in place and return the new shape.
+
+    H5: writes ``<name>.cropping.h5`` next to the original with every group
+    and attribute copied and ``/exchange/data`` cropped, records
+    ``crop_offset_zyx`` (offset into the uncropped volume, cumulative over
+    repeated crops) and ``original_shape_zyx`` on the dataset, checks it, then
+    replaces the original. TIFF: deletes slices outside the z range, rewrites
+    the rest cropped in y/x (file names keep their original slice numbers)
+    and writes ``crop.json``. ``progress(done, total)`` is called as slices
+    are written.
+    """
+    info = recon_volume_info(path)
+    nz, ny, nx = info["shape"]
+    (z0, z1), (y0, y1), (x0, x1) = box["z"], box["y"], box["x"]
+    if not (0 <= z0 < z1 <= nz and 0 <= y0 < y1 <= ny and 0 <= x0 < x1 <= nx):
+        raise ValueError(f"crop box {box} outside volume {info['shape']}")
+    new_shape = (z1 - z0, y1 - y0, x1 - x0)
+    if new_shape == (nz, ny, nx):
+        return new_shape
+    need = int(np.prod(new_shape)) * np.dtype(info["dtype"]).itemsize
+    if info["kind"] == "h5":
+        free = shutil.disk_usage(os.path.dirname(os.path.abspath(path))).free
+        if free < need * 1.05:
+            raise OSError(f"not enough free space to write the cropped copy "
+                          f"({need / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free)")
+        return _apply_crop_h5(path, info, box, new_shape, progress)
+    return _apply_crop_tiff(path, info, box, new_shape, progress)
+
+
+def _apply_crop_h5(path, info, box, new_shape, progress):
+    (z0, z1), (y0, y1), (x0, x1) = box["z"], box["y"], box["x"]
+    tmp = path[:-3] + ".cropping.h5" if path.endswith(".h5") else path + ".cropping"
+    try:
+        with h5py.File(path, "r", locking=False) as src, \
+                h5py.File(tmp, "w", locking=False) as dst:
+            for k, v in src.attrs.items():
+                dst.attrs[k] = v
+            for name in src:
+                if name != "exchange":
+                    src.copy(src[name], dst, name=name)
+            sx, dx = src["exchange"], dst.create_group("exchange")
+            for k, v in sx.attrs.items():
+                dx.attrs[k] = v
+            for name in sx:
+                if name != "data":
+                    sx.copy(sx[name], dx, name=name)
+            sd = sx["data"]
+            dd = dx.create_dataset("data", shape=new_shape, dtype=sd.dtype)
+            for k, v in sd.attrs.items():
+                dd.attrs[k] = v
+            off = np.asarray(sd.attrs.get(CROP_OFFSET_ATTR, (0, 0, 0)), dtype=np.int64)
+            dd.attrs[CROP_OFFSET_ATTR] = off + np.array([z0, y0, x0], dtype=np.int64)
+            dd.attrs[CROP_ORIG_SHAPE_ATTR] = np.asarray(
+                sd.attrs.get(CROP_ORIG_SHAPE_ATTR, sd.shape), dtype=np.int64)
+            # ~256 MB per read keeps memory flat on 100 GB volumes.
+            step = max(1, int(256e6 // max(1, sd.shape[1] * sd.shape[2] * sd.dtype.itemsize)))
+            total = z1 - z0
+            for z in range(z0, z1, step):
+                ze = min(z1, z + step)
+                dd[z - z0:ze - z0] = sd[z:ze, y0:y1, x0:x1]
+                if progress:
+                    progress(ze - z0, total)
+            mid = (z0 + z1) // 2
+            if (dd.shape != new_shape or
+                    not np.array_equal(dd[mid - z0], sd[mid, y0:y1, x0:x1])):
+                raise IOError("verification of the cropped copy failed")
+        mode = os.stat(path).st_mode
+        os.replace(tmp, path)
+        os.chmod(path, mode)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    return new_shape
+
+
+def _apply_crop_tiff(path, info, box, new_shape, progress):
+    import tifffile
+    (z0, z1), (y0, y1), (x0, x1) = box["z"], box["y"], box["x"]
+    files = info["files"]
+    prev = {}
+    cj = os.path.join(path, "crop.json")
+    if os.path.isfile(cj):
+        with open(cj) as f:
+            prev = json.load(f)
+    off = np.asarray(prev.get(CROP_OFFSET_ATTR, (0, 0, 0))) + np.array([z0, y0, x0])
+    orig = prev.get(CROP_ORIG_SHAPE_ATTR, list(info["shape"]))
+    total = z1 - z0
+    for i, fn in enumerate(files[z0:z1]):
+        img = tifffile.imread(fn)[y0:y1, x0:x1]
+        tmp = fn + ".cropping"
+        tifffile.imwrite(tmp, img)
+        os.replace(tmp, fn)
+        if progress:
+            progress(i + 1, total)
+    for fn in files[:z0] + files[z1:]:
+        os.remove(fn)
+    with open(cj, "w") as f:
+        json.dump({CROP_OFFSET_ATTR: [int(v) for v in off],
+                   CROP_ORIG_SHAPE_ATTR: [int(v) for v in orig]}, f)
+    return new_shape
+
+
+def save_crop_preview_png(result: dict, sample: dict, out_png: str) -> str:
+    """Three std projections with the crop box drawn in red."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig = plot_crop_preview(result, sample, plt.figure(figsize=(13, 4.5)))
+    fig.savefig(out_png, dpi=70)
+    plt.close(fig)
+    return out_png
+
+
+def plot_crop_preview(result: dict, sample: dict, fig):
+    """Draw the three std projections and the crop box into ``fig``."""
+    from matplotlib.patches import Rectangle
+    fig.clear()
+    sc = {"z": sample["stride"], "y": sample["block"], "x": sample["block"]}
+    box = result["box"]
+    titles = {"yx": "top (y × x)", "zx": "front (z × x)", "zy": "side (z × y)"}
+    for i, k in enumerate(("yx", "zx", "zy")):
+        ax = fig.add_subplot(1, 3, i + 1)
+        p = result["projections"][k]
+        lo, hi = np.nanpercentile(p, [1, 99]) if np.isfinite(p).any() else (0, 1)
+        ax.imshow(np.nan_to_num(p, nan=lo), cmap="gray", vmin=lo, vmax=hi, aspect="auto")
+        a0, a1 = k[0], k[1]
+        r0, r1 = box[a0][0] / sc[a0], box[a0][1] / sc[a0]
+        c0, c1 = box[a1][0] / sc[a1], box[a1][1] / sc[a1]
+        ax.add_patch(Rectangle((c0 - 0.5, r0 - 0.5), c1 - c0, r1 - r0,
+                               fill=False, ec="red", lw=1.5))
+        ax.set_title(titles[k], fontsize=9)
+        ax.set_xticks([]); ax.set_yticks([])
+    fig.tight_layout()
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Auto rows: reconstruct only the rows that contain the sample
+# ---------------------------------------------------------------------------
+#
+# The sample's vertical extent is the same at every angle, so it is read from
+# the first projection (flat / dark normalised, as View Data shows it), and the
+# full reconstruction gets --start-row / --end-row. Takes a couple of seconds.
+# What is constant down a column (holder, capillary) or along a row
+# (flat-field stripes) is removed; objects entering from the side of the
+# field (holders) and faint ones (glue, a few % attenuation) are ignored; each
+# kept object is grown up and down so faint edges are not cut.
+
+
+def _cmd_get(cmd: list[str], flag: str):
+    for i, tok in enumerate(cmd[:-1]):
+        if tok == flag:
+            return cmd[i + 1]
+    return None
+
+
+def rows_from_projection(proj_file: str, margin: int = 64, k: float = 6.0,
+                         block: int = 4, full_binning: int = 0) -> tuple | None:
+    """Sample rows ``(start, end)`` (end exclusive) from the first projection
+    of ``proj_file``. ``None`` means keep every row (nothing found, sample
+    spans the height, or no flat field to normalise with)."""
+    from scipy import ndimage as ndi
+    with h5py.File(proj_file, "r", locking=False) as f:
+        d = f["/exchange/data"]
+        if "/exchange/data_white" not in f or f["/exchange/data_white"].shape[0] == 0:
+            return None
+        n_rows = int(d.shape[1])
+        # Same frames as View Data's normalised view: first projection,
+        # first flat, first dark.
+        flat = f["/exchange/data_white"][0].astype(np.float32)
+        if "/exchange/data_dark" in f and f["/exchange/data_dark"].shape[0] > 0:
+            dark = f["/exchange/data_dark"][0].astype(np.float32)
+        else:
+            dark = np.zeros_like(flat)
+        proj = d[0].astype(np.float32)
+    att = -np.log(np.clip((proj - dark) / np.maximum(flat - dark, 1e-3), 1e-3, None))
+    ny, nx = att.shape[0] // block, att.shape[1] // block
+    a = att[:ny * block, :nx * block].reshape(ny, block, nx, block).mean(axis=(1, 3))
+    a = ndi.gaussian_filter(a, 2.0)
+    r = a - np.median(a, axis=0, keepdims=True)    # constant down a column: holder
+    r = r - np.median(r, axis=1, keepdims=True)    # constant along a row: stripes
+    noise = 1.4826 * np.median(np.abs(r - np.median(r)))
+    peak = np.percentile(r, 99.9)
+    # Objects need contrast relative to the strongest one, not just above
+    # noise: faint support material / glue (a few % attenuation) is left out,
+    # small particles of the sample (tens of %) are kept.
+    m = ndi.binary_opening(r > max(k * noise, 0.15 * peak), iterations=2)
+    lab, n = ndi.label(m)
+    if n == 0:
+        return None
+    sizes = ndi.sum(m, lab, np.arange(1, n + 1))
+    objs = ndi.find_objects(lab)
+    biggest = int(np.argmax(sizes))
+    # The column median rises where material fills most of a column, which
+    # can eat the faint edge of a particle; grow each object up and down in
+    # its own columns while the signal stays above a lower threshold.
+    low = r > max(k / 2 * noise, 0.08 * peak)
+    spans = []
+    for i in np.flatnonzero(sizes >= max(100, 0.002 * sizes.max())):
+        (z0, z1), (c0, c1) = (objs[i][0].start, objs[i][0].stop), (objs[i][1].start, objs[i][1].stop)
+        if z1 - z0 > 0.8 * ny and c1 - c0 < 0.08 * nx:   # tall thin holder residue
+            continue
+        if i != biggest and (c0 == 0 or c1 >= nx):      # holder entering from the side
+            continue
+        rows_on = low[:, c0:c1].mean(axis=1) > 0.1
+        while z0 > 0 and rows_on[z0 - 1]:
+            z0 -= 1
+        while z1 < ny and rows_on[z1]:
+            z1 += 1
+        spans.append((z0 * block, z1 * block))
+    if not spans:
+        return None
+    step = 2 ** full_binning
+    start = max(0, (min(s[0] for s in spans) - margin) // step * step)
+    end = min(n_rows, -(-(max(s[1] for s in spans) + margin) // step) * step)
+    if end - start >= n_rows or end <= start:
+        return None
+    return int(start), int(end)
+
+
+def run_autorows(cmd: list[str], margin: int = 64, dry_run: bool = False,
+                 env: dict | None = None) -> int:
+    """Find the sample rows from the first projection, then run ``cmd`` (a
+    full tomocupy reconstruction) with ``--start-row`` / ``--end-row``. A
+    command that already sets either flag runs unchanged; if detection
+    fails, every row is reconstructed. Returns the reconstruction's exit
+    code (0 for ``dry_run``)."""
+    say = lambda m: print(f"[autorows] {m}", flush=True)
+    rows = None
+    if _cmd_get(cmd, "--start-row") or _cmd_get(cmd, "--end-row"):
+        say("rows set by hand; running unchanged")
+    else:
+        fn = _cmd_get(cmd, "--file-name")
+        try:
+            with h5py.File(fn, "r", locking=False) as f:
+                n_rows = int(f["/exchange/data"].shape[1])
+            rows = rows_from_projection(fn, margin,
+                                        full_binning=int(_cmd_get(cmd, "--binning") or 0))
+            say(f"sample rows {rows[0]}-{rows[1]} of {n_rows} "
+                f"({(rows[1] - rows[0]) / n_rows * 100:.0f} %)" if rows
+                else "sample fills the height; reconstructing all rows")
+        except Exception as e:   # never block the reconstruction on detection
+            say(f"detection failed ({e}); reconstructing all rows")
+    full = list(cmd)
+    if rows:
+        full += ["--start-row", str(rows[0]), "--end-row", str(rows[1])]
+    if dry_run:
+        say("would run: " + " ".join(full))
+        return 0
+    return subprocess.run(full, env=env).returncode
 
 
 # ---------------------------------------------------------------------------

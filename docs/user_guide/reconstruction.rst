@@ -103,6 +103,97 @@ Geometry tab; a value you type there yourself is used for every dataset.
 **CamRot** estimates the camera tilt from AI CORs at two heights (see
 :doc:`ai_reco`).
 
+.. _auto-rows:
+
+Auto rows
+---------
+
+Tick **Auto rows** (next to *View Full*) to reconstruct only the rows that
+contain the sample instead of the whole vertical stack. It applies to every
+full reconstruction: *Full*, the Full step of *AI Reco*, *Batch Full* and
+Phase C of *Batch AI Reco*.
+
+Before each full reconstruction, the first projection is read with the
+first flat and dark (the normalised image View Data shows) and the rows
+containing the sample are found: what is constant down each column (holder,
+capillary) or along each row (flat-field stripes) is removed, compact objects
+above the noise are kept, and each object is grown up and down in its own
+columns so faint edges are not cut. The full reconstruction then runs with
+``--start-row`` / ``--end-row`` over those rows plus 64 rows of margin.
+
+- Detection takes well under a second per file.
+- Anything at a given height counts, so holder bases or glue may be kept;
+  the aim is to drop empty rows, never sample. A sample that fills the
+  height keeps every row.
+- Rows set by hand (``--start-row`` / ``--end-row`` on the Performance tab)
+  are respected; if detection fails, every row is reconstructed.
+- The rows used appear as ``[autorows]`` lines in the job output (batch
+  log, or the terminal for single runs).
+- Try and AI COR searches are not affected.
+- For remote batch machines, ``tomogui-cli`` must be installed in the
+  remote conda env.
+
+.. _auto-crop:
+
+Auto Crop
+---------
+
+Full reconstructions often hold far more air than sample. **Auto Crop**
+(next to *Blocked Views*) finds the sample in the full reconstruction of
+the checked files (or the highlighted one) and rewrites each volume
+cropped to it.
+
+How the box is found
+   About 100 evenly spaced slices are read and block-averaged into a
+   coarse 3-D copy of the volume. A voxel counts as sample when it is
+   denser than ``median + thr × (dense − median)`` (``dense`` = 99.9th
+   percentile inside the reconstruction circle). Working in 3-D keeps
+   small particles — they are as dense per voxel as large ones — while
+   less dense sample holders, capillary walls and glue fall below the
+   threshold. Connected objects smaller than 0.5 % of the largest are
+   ignored as noise. The box around what remains, plus the margin, is the
+   crop. Analysis takes seconds per file, whatever the volume size, and an
+   all-zero (failed) reconstruction is reported as empty.
+
+Review in the viewer
+   The image viewer switches to crop review, with a green crop bar above
+   the image and the crop box drawn in red:
+
+   - **Top / Front / Side** show the y × x, z × x and z × y planes
+     (projections of the whole volume, at voxel scale).
+   - The file selector steps through the analysed files; **crop this
+     file** includes or skips the current one.
+   - *thr* (default 0.45; higher leaves out holders and glue, lower keeps
+     fainter material) and *margin* (default 32 px) update every box at
+     once.
+   - To set the box by hand, use **Draw** on the image toolbar and draw it
+     on the current plane (VisPy), or drag the red box and its handles
+     (pyqtgraph). A drawn box sets the two axes of that plane; changing
+     *thr* or *margin* resets it.
+   - The bar shows the box, the fraction kept and the total space freed.
+     **Cancel** leaves without changing anything.
+
+Cropping
+   **Crop N — frees X GB** asks for confirmation, then rewrites each
+   included file in place:
+
+   - **h5** — a cropped copy (``<name>.cropping.h5``) is written next to
+     the original with every metadata group kept, checked, then moved
+     over the original. ``/exchange/data`` gains ``crop_offset_zyx``
+     (offset into the uncropped volume, cumulative over repeated crops)
+     and ``original_shape_zyx``. Needs free space for the cropped copy.
+   - **tiff** — slices outside the z range are deleted, the rest are
+     rewritten cropped (file names keep their slice numbers), and
+     ``crop.json`` records the offset.
+
+   ``h5links`` / ``h5sino`` (virtual datasets) and ``zarr`` are not
+   supported. Auto Crop refuses to run while reconstructions are running.
+
+.. warning::
+
+   Cropped voxels are deleted. Check the preview — material outside the
+   red box can only be recovered by reconstructing again.
+
 Output folders
 --------------
 

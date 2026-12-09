@@ -1,4 +1,4 @@
-import os, glob, json, shutil, time
+import os, sys, glob, json, shutil, time
 
 # HDF5 file locking on NFS is broken (returns EAGAIN even when nothing holds
 # the file). Disable it globally in this process AND its subprocesses BEFORE
@@ -67,7 +67,9 @@ from .theme_manager import ThemeManager
 from .chatbot import ChatBotDialog
 from .hdf5_viewer import HDF5ImageDividerDialog
 from .batch_progress_window import ProgressWindow, JobQueueWindow
-from .headless import detect_blocked_views, format_blocked_views
+from .headless import (detect_blocked_views, format_blocked_views,
+                       sample_recon_volume, crop_box_from_sample, crop_is_noop,
+                       apply_crop)
 from .claude_panel import ClaudePanel
 
 
@@ -252,6 +254,38 @@ class BlockedViewsWorker(QThread):
                 self.file_failed.emit(path, str(e))
 
 
+class CropWorker(QThread):
+    """Auto-crop off the GUI thread. ``mode='detect'`` samples each volume
+    (about 100 slices); ``mode='apply'`` rewrites each volume cropped."""
+    detected = pyqtSignal(str, str, dict)      # proj_file, recon_path, sample
+    cropped = pyqtSignal(str, str, tuple)      # proj_file, recon_path, new shape
+    progress = pyqtSignal(str, int, int)       # recon_path, done, total
+    failed = pyqtSignal(str, str)              # recon_path, message
+
+    def __init__(self, mode, jobs, parent=None):
+        super().__init__(parent)
+        self.mode = mode
+        self.jobs = jobs   # detect: [(proj, recon)]; apply: [(proj, recon, box)]
+
+    def run(self):
+        for job in self.jobs:
+            proj, recon = job[0], job[1]
+            try:
+                if self.mode == "detect":
+                    self.detected.emit(proj, recon, sample_recon_volume(recon))
+                else:
+                    last = [-1]
+
+                    def _prog(done, total, _r=recon):
+                        pct = int(100 * done / max(1, total))
+                        if pct != last[0]:
+                            last[0] = pct
+                            self.progress.emit(_r, done, total)
+                    self.cropped.emit(proj, recon, apply_crop(recon, job[2], _prog))
+            except Exception as e:
+                self.failed.emit(recon, str(e))
+
+
 class TomoGUI(QWidget):
     def __init__(self):
         super().__init__()
@@ -303,6 +337,10 @@ class TomoGUI(QWidget):
         self._blocked_views = {}  # normpath(h5) -> tomocupy --blocked-views value
         self._blocked_last_auto = None  # last value auto-filled into the Geometry field
         self._blocked_worker = None
+        self._crop_worker = None
+        self._crop_entries = []
+        self._crop_review = None   # crop review state while the bar is shown
+        self._crop_drawing = False
         self._batch_active = False      # while True, per-scan param load/save is suppressed
         self._sync_watcher = None       # SyncWatcher thread
         self._sync_queue = []
@@ -503,6 +541,18 @@ class TomoGUI(QWidget):
         self.view_btn.setEnabled(True)
         self.view_btn.clicked.connect(self.view_full_reconstruction)
         single_full_ops.addWidget(self.view_btn)
+        self.auto_rows_box = QCheckBox("Auto rows")
+        self.auto_rows_box.setStyleSheet("QCheckBox { font-size: 10.5pt; }")
+        self.auto_rows_box.setToolTip(
+            "Reconstruct only the rows that contain the sample. Before every "
+            "full reconstruction (Full, AI Reco, Batch Full, Batch AI) the "
+            "first projection (flat/dark normalised) is read to find the "
+            "sample's top and bottom, and the full reconstruction gets "
+            "--start-row / --end-row. Takes a couple of seconds; a sample "
+            "that fills the height keeps every row. Rows set by hand on the "
+            "Performance tab are respected."
+        )
+        single_full_ops.addWidget(self.auto_rows_box)
         single_full_ops.addStretch(1)
         save_log_btn = QPushButton(" Save Log ")
         save_log_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
@@ -789,6 +839,16 @@ class TomoGUI(QWidget):
             "is below this fraction of the median projection sum is excluded."
         )
         batch_ops.addWidget(self.blocked_thr)
+        self.crop_btn = QPushButton("Auto Crop")
+        self.crop_btn.setStyleSheet("QPushButton { font-size: 10.5pt; color: #2e7d32; }")
+        self.crop_btn.setToolTip(
+            "Find the sample in the full reconstruction of the checked files "
+            "(or the highlighted one) and crop away the empty volume around "
+            "it. The crop box is shown on the viewer (Top / Front / Side "
+            "planes) for review; files are rewritten only after you confirm."
+        )
+        self.crop_btn.clicked.connect(self._auto_crop)
+        batch_ops.addWidget(self.crop_btn)
         batch_ops.addWidget(QLabel("max Δ:"))
         self.cor_outlier_max = QDoubleSpinBox()
         self.cor_outlier_max.setRange(1.0, 1000.0)
@@ -1135,6 +1195,8 @@ class TomoGUI(QWidget):
 
         toolbar_row.addStretch(1)
         right_layout.addLayout(toolbar_row)
+        self._crop_bar = self._build_crop_bar()
+        right_layout.addWidget(self._crop_bar)
         self.canvas_widget.installEventFilter(self)
 
         canvas_slider_frame = QVBoxLayout()
@@ -3651,6 +3713,7 @@ class TomoGUI(QWidget):
             "cuda_try":        self.cuda_box_try.value(),
             "cuda_full":       self.cuda_full_box.value(),
             "use_conf":        self.use_conf_box.isChecked(),
+            "auto_rows":       self.auto_rows_box.isChecked(),
             "config_try":      self.config_editor_try.toPlainText(),
             "config_full":     self.config_editor_full.toPlainText(),
         }
@@ -3681,6 +3744,7 @@ class TomoGUI(QWidget):
             self.cuda_box_try.setValue(int(params.get("cuda_try", 0)))
             self.cuda_full_box.setValue(int(params.get("cuda_full", 0)))
             self.use_conf_box.setChecked(bool(params.get("use_conf", False)))
+            self.auto_rows_box.setChecked(bool(params.get("auto_rows", False)))
             self.config_editor_try.setPlainText(params.get("config_try", ""))
             self.config_editor_full.setPlainText(params.get("config_full", ""))
             for tab_key, widget_dict in [
@@ -4271,6 +4335,7 @@ class TomoGUI(QWidget):
         cmd = self._inject_recon_folder(cmd, proj_file=proj_file)
         cmd = self._inject_blocked_views(cmd)
         self._warn_recon_ignored(cmd)
+        cmd = self._wrap_auto_rows(cmd)
 
         scan_id = None
         if proj_file:
@@ -5149,6 +5214,7 @@ class TomoGUI(QWidget):
         cmd = self._inject_recon_folder(cmd, proj_file=self._cmd_value(cmd, "--file-name"))
         cmd = self._inject_blocked_views(cmd)
         self._warn_recon_ignored(cmd)
+        cmd = self._wrap_auto_rows(cmd, machine)
         if machine == "Local":
             return cmd
 
@@ -5590,6 +5656,9 @@ class TomoGUI(QWidget):
             return
 
         if not VISPY_AVAILABLE:
+            if self._crop_review is not None:
+                self.log_output.append("Drag the red crop box or its handles to change it.")
+                return
             # PyQtGraph: place a resizable RectROI on the image
             h, w = self._current_img.shape[:2]
             if self._pg_roi_item is not None:
@@ -5611,6 +5680,8 @@ class TomoGUI(QWidget):
     def _on_vispy_mouse_click(self, event):
         """Handle mouse press for ROI drawing"""
         if not self._drawing_roi:
+            if self._crop_review is not None:
+                return   # the crop box stays; use Draw to redraw it
             if self.roi_extent is not None:
                 # Click clears existing ROI
                 self._clear_roi()
@@ -5641,6 +5712,9 @@ class TomoGUI(QWidget):
         # Draw ROI rectangle with vispy
         self._draw_roi_visual()
         self.view.camera.interactive = True
+        if self._crop_review is not None:
+            self._crop_roi_edited()
+            return
 
         self.log_output.append(
             f"ROI set: x[{int(self.roi_extent[0])}:{int(self.roi_extent[1])}], "
@@ -5675,6 +5749,8 @@ class TomoGUI(QWidget):
         x0, y0 = pos.x(), pos.y()
         x1, y1 = x0 + size.x(), y0 + size.y()
         self.roi_extent = (min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1))
+        if self._crop_review is not None and not self._crop_drawing:
+            self._crop_roi_edited()
 
     def _pg_apply_levels(self, vmin, vmax):
         """Update display levels on the pyqtgraph ImageItem without reloading the image."""
@@ -6141,6 +6217,13 @@ class TomoGUI(QWidget):
             # isn't left showing a stale frame from another file.
             self._blank_viewer()
             return
+        if getattr(self, "_crop_review", None) is not None:
+            self._crop_exit(blank=False)   # another image replaces the crop view
+        self._display_array(img, img_path)
+
+    def _display_array(self, img, img_path=None):
+        """Put a 2-D array on the viewer (contrast, colormap, zoom kept as
+        for any other image). Used by show_image and the crop review."""
         h, w = img.shape
         self._current_img = img
         self._current_img_path = img_path
@@ -7263,6 +7346,333 @@ class TomoGUI(QWidget):
         self._save_blocked_views()
         self._sync_blocked_views_widget(self.highlight_scan)
 
+    # ----- Auto crop of full reconstructions -----
+    def _auto_crop(self):
+        if self._crop_worker is not None and self._crop_worker.isRunning():
+            return
+        if self.batch_running or self._running_full_file:
+            QMessageBox.warning(self, "Auto Crop",
+                                "Wait for the running reconstructions to finish.")
+            return
+        data_folder = self.data_path.text().strip()
+        projs = [fi.get('path') for fi in self.batch_file_main_list
+                 if fi['checkbox'].isChecked() and fi.get('path')]
+        if not projs and self.highlight_scan:
+            projs = [self.highlight_scan]
+        if not projs:
+            QMessageBox.warning(self, "Auto Crop", "No files selected.")
+            return
+        jobs = []
+        for proj in projs:
+            info = self._resolve_full_recon(data_folder, os.path.splitext(os.path.basename(proj))[0])
+            if info['kind'] == 'h5':
+                jobs.append((proj, info['h5_path']))
+            elif info['kind'] == 'tiff':
+                jobs.append((proj, os.path.dirname(info['tiff_files'][0])))
+            else:
+                why = ("zarr is not supported" if info['kind'] == 'zarr'
+                       else "no full reconstruction")
+                self.log_output.append(
+                    f'<span style="color:#888;">Auto Crop: skipping '
+                    f'{os.path.basename(proj)} ({why}).</span>')
+        if not jobs:
+            return
+        self._crop_entries = []
+        self.crop_btn.setEnabled(False)
+        self.log_output.append(
+            f'<span style="color:#2e7d32;">Auto Crop: analysing {len(jobs)} '
+            f'reconstruction(s)…</span>')
+        w = CropWorker("detect", jobs, self)
+        w.detected.connect(lambda p, r, smp: self._crop_entries.append(
+            {"proj": p, "recon": r, "sample": smp}))
+        w.failed.connect(self._on_crop_failed)
+        w.finished.connect(self._on_crop_detect_finished)
+        self._crop_worker = w
+        w.start()
+
+    def _on_crop_failed(self, recon, msg):
+        self.log_output.append(
+            f'<span style="color:red;">Auto Crop: {os.path.basename(recon)}: {msg}</span>')
+
+    def _on_crop_detect_finished(self):
+        self.crop_btn.setEnabled(True)
+        entries, self._crop_entries = self._crop_entries, []
+        if entries:
+            self._crop_enter_review(entries)
+
+    # ----- crop review in the main viewer -----
+    def _build_crop_bar(self):
+        bar = QFrame()
+        bar.setObjectName("cropBar")
+        bar.setStyleSheet("QFrame#cropBar { border: 2px solid #2e7d32; border-radius: 4px; }")
+        outer = QVBoxLayout(bar)
+        outer.setContentsMargins(6, 2, 6, 2)
+        outer.setSpacing(2)
+        lay = QHBoxLayout()          # row 1: file, include, planes, cancel
+        lay.setSpacing(6)
+        row2 = QHBoxLayout()         # row 2: threshold, margin, box, crop
+        row2.setSpacing(6)
+        outer.addLayout(lay)
+        outer.addLayout(row2)
+        title = QLabel("Crop")
+        title.setStyleSheet("font-weight: bold; color: #2e7d32;")
+        lay.addWidget(title)
+        self._crop_file_box = QComboBox()
+        self._crop_file_box.setMinimumWidth(120)
+        self._crop_file_box.currentIndexChanged.connect(self._crop_select_file)
+        lay.addWidget(self._crop_file_box, 1)
+        self._crop_include = QCheckBox("crop this file")
+        self._crop_include.toggled.connect(self._crop_include_toggled)
+        lay.addWidget(self._crop_include)
+        self._crop_plane_btns = {}
+        for key, label, tip in (("yx", "Top", "y × x plane, looking down z"),
+                                ("zx", "Front", "z × x plane, looking along y"),
+                                ("zy", "Side", "z × y plane, looking along x")):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setToolTip(tip)
+            b.setMinimumWidth(60)
+            b.clicked.connect(lambda _c, k=key: self._crop_set_plane(k))
+            lay.addWidget(b)
+            self._crop_plane_btns[key] = b
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(lambda: self._crop_exit())
+        lay.addWidget(cancel)
+        row2.addWidget(QLabel("thr"))
+        self._crop_thr = QDoubleSpinBox()
+        self._crop_thr.setRange(0.05, 0.95)
+        self._crop_thr.setDecimals(2)
+        self._crop_thr.setSingleStep(0.05)
+        self._crop_thr.setValue(0.45)
+        self._crop_thr.setToolTip("Density threshold, as a fraction of the dense "
+                                  "material: raise it to leave out holders, "
+                                  "capillary walls and glue, lower it to keep "
+                                  "fainter material. Resets boxes you drew by hand.")
+        self._crop_thr.valueChanged.connect(lambda _v: self._crop_recompute(reset_manual=True))
+        row2.addWidget(self._crop_thr)
+        row2.addWidget(QLabel("margin"))
+        self._crop_margin = QSpinBox()
+        self._crop_margin.setRange(0, 2000)
+        self._crop_margin.setValue(32)
+        self._crop_margin.setSuffix(" px")
+        self._crop_margin.setToolTip("Voxels kept around the sample on every side. "
+                                     "Resets boxes you drew by hand.")
+        self._crop_margin.valueChanged.connect(lambda _v: self._crop_recompute(reset_manual=True))
+        row2.addWidget(self._crop_margin)
+        self._crop_info = QLabel("")
+        row2.addWidget(self._crop_info, 1)
+        self._crop_go = QPushButton("Crop")
+        self._crop_go.setStyleSheet("QPushButton { color: #2e7d32; font-weight: bold; }")
+        self._crop_go.clicked.connect(self._crop_confirm)
+        row2.addWidget(self._crop_go)
+        bar.setToolTip("The red box is the crop. Switch planes with Top / Front / "
+                       "Side; use Draw on the image toolbar to draw a new box on "
+                       "the current plane.")
+        bar.hide()
+        return bar
+
+    def _crop_enter_review(self, entries):
+        self._blank_viewer()   # no file handle kept on volumes about to be rewritten
+        for e in entries:
+            e["manual"] = False
+        self._crop_review = {"entries": entries, "idx": 0, "plane": "yx"}
+        self._crop_file_box.blockSignals(True)
+        self._crop_file_box.clear()
+        self._crop_file_box.addItems([os.path.basename(e["recon"].rstrip("/")) for e in entries])
+        self._crop_file_box.blockSignals(False)
+        self._crop_recompute(reset_manual=True, initial=True)
+        self._crop_bar.show()
+        self._crop_select_file(0)
+        self.log_output.append(
+            '<span style="color:#2e7d32;">Auto Crop: the red box on the viewer is '
+            'the crop. Check Top / Front / Side, adjust thr / margin or Draw a '
+            'box, then click Crop.</span>')
+
+    def _crop_nbytes(self, e):
+        return int(np.prod(e["sample"]["shape"])) * np.dtype(e["sample"]["info"]["dtype"]).itemsize
+
+    def _crop_update_keep(self, e):
+        b, shape = e["result"]["box"], e["sample"]["shape"]
+        e["result"]["keep"] = float(np.prod([b[a][1] - b[a][0] for a in "zyx"]) / np.prod(shape))
+        e["noop"] = crop_is_noop(b, shape)
+        e["freed"] = 0 if e["noop"] else self._crop_nbytes(e) * (1 - e["result"]["keep"])
+
+    def _crop_recompute(self, reset_manual=False, initial=False):
+        st = self._crop_review
+        if st is None:
+            return
+        for e in st["entries"]:
+            if reset_manual or not e.get("manual"):
+                e["result"] = crop_box_from_sample(e["sample"], self._crop_thr.value(),
+                                                   self._crop_margin.value())
+                e["manual"] = False
+            self._crop_update_keep(e)
+            if initial:
+                e["include"] = not e["noop"]
+            elif e["noop"]:
+                e["include"] = False
+        self._crop_refresh_labels()
+        self._crop_render()
+
+    def _crop_refresh_labels(self):
+        st = self._crop_review
+        e = st["entries"][st["idx"]]
+        b = e["result"]["box"]
+        self._crop_include.blockSignals(True)
+        self._crop_include.setChecked(bool(e.get("include")))
+        self._crop_include.setEnabled(not e["noop"])
+        self._crop_include.blockSignals(False)
+        self._crop_info.setText(
+            "volume is empty (all zeros)" if e["result"].get("empty") else
+            "nothing to crop" if e["noop"] else
+            f"z {b['z'][0]}–{b['z'][1]}  y {b['y'][0]}–{b['y'][1]}  x {b['x'][0]}–{b['x'][1]}"
+            f"  ({e['result']['keep'] * 100:.0f} %{', drawn' if e.get('manual') else ''})")
+        sel = [x for x in st["entries"] if x.get("include") and not x["noop"]]
+        gb = sum(x["freed"] for x in sel) / 1e9
+        self._crop_go.setText(f"Crop {len(sel)} — frees {gb:.1f} GB")
+        self._crop_go.setEnabled(bool(sel))
+
+    def _crop_select_file(self, idx):
+        st = self._crop_review
+        if st is None or not (0 <= idx < len(st["entries"])):
+            return
+        st["idx"] = idx
+        self._crop_refresh_labels()
+        self._crop_render(reset_view=True)
+
+    def _crop_set_plane(self, plane):
+        if self._crop_review is None:
+            return
+        self._crop_review["plane"] = plane
+        self._crop_render(reset_view=True)
+
+    def _crop_include_toggled(self, on):
+        st = self._crop_review
+        if st is not None:
+            st["entries"][st["idx"]]["include"] = bool(on)
+            self._crop_refresh_labels()
+
+    def _crop_render(self, reset_view=False):
+        """Show the current plane at voxel scale with the crop box."""
+        st = self._crop_review
+        if st is None:
+            return
+        e = st["entries"][st["idx"]]
+        plane = st["plane"]
+        for k, b in self._crop_plane_btns.items():
+            b.setChecked(k == plane)
+        smp = e["sample"]
+        n = dict(zip("zyx", smp["shape"]))
+        sc = {"z": smp["stride"], "y": smp["block"], "x": smp["block"]}
+        a0, a1 = plane[0], plane[1]
+        p = e["result"]["projections"][plane]
+        fill = np.nanmin(p) if np.isfinite(p).any() else 0.0
+        img = np.repeat(np.repeat(np.nan_to_num(p, nan=fill), sc[a0], axis=0),
+                        sc[a1], axis=1)[:n[a0], :n[a1]].astype(np.float32)
+        if reset_view:
+            self._reset_view_state()
+        self._crop_drawing = True
+        try:
+            self._display_array(img, None)
+            box = e["result"]["box"]
+            (r0, r1), (c0, c1) = box[a0], box[a1]
+            if VISPY_AVAILABLE:
+                self.roi_extent = (c0, c1, r0, r1)
+                self._draw_roi_visual()
+            else:
+                self._pg_roi_item = pg.RectROI([c0, r0], [c1 - c0, r1 - r0],
+                                               pen=pg.mkPen('r', width=2))
+                self._pg_roi_item.sigRegionChanged.connect(self._pg_roi_changed)
+                self._pg_view_box.addItem(self._pg_roi_item)
+                self._pg_roi_changed(self._pg_roi_item)
+        finally:
+            self._crop_drawing = False
+        names = {"yx": "top (y × x)", "zx": "front (z × x)", "zy": "side (z × y)"}
+        self.filename_label.setText(
+            f"{os.path.basename(e['recon'].rstrip('/'))} — {names[plane]} — "
+            f"std projection; red box = crop")
+
+    def _crop_roi_edited(self):
+        """A box drawn / dragged on the current plane sets that plane's two axes."""
+        st = self._crop_review
+        if st is None or self.roi_extent is None:
+            return
+        e = st["entries"][st["idx"]]
+        plane = st["plane"]
+        n = dict(zip("zyx", e["sample"]["shape"]))
+        x0, x1, y0, y1 = self.roi_extent
+        a0, a1 = plane[0], plane[1]
+        r = (int(max(0, round(y0))), int(min(n[a0], round(y1))))
+        c = (int(max(0, round(x0))), int(min(n[a1], round(x1))))
+        if r[1] - r[0] < 1 or c[1] - c[0] < 1:
+            return
+        box = dict(e["result"]["box"])
+        box[a0], box[a1] = r, c
+        e["result"] = dict(e["result"], box=box)
+        e["manual"] = True
+        self._crop_update_keep(e)
+        e["include"] = not e["noop"]
+        self._crop_refresh_labels()
+
+    def _crop_exit(self, blank=True):
+        if self._crop_review is None:
+            return
+        self._crop_review = None
+        self._crop_bar.hide()
+        if blank:
+            self._blank_viewer()
+        else:
+            self._clear_roi()
+
+    def _crop_confirm(self):
+        st = self._crop_review
+        if st is None:
+            return
+        sel = [e for e in st["entries"] if e.get("include") and not e["noop"]]
+        if not sel:
+            return
+        gb = sum(e["freed"] for e in sel) / 1e9
+        r = QMessageBox.question(
+            self, "Crop reconstructions",
+            f"Crop {len(sel)} reconstruction(s) in place and free {gb:.1f} GB?\n\n"
+            "The voxels outside each red box are deleted and cannot be "
+            "recovered without reconstructing again. The offset into the "
+            "original volume is recorded in the file "
+            "(crop_offset_zyx, or crop.json for TIFF).",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if r != QMessageBox.Yes:
+            return
+        self._crop_exit()
+        jobs = [(e["proj"], e["recon"], e["result"]["box"]) for e in sel]
+        self.crop_btn.setEnabled(False)
+        self._crop_progress_shown = {}
+        w = CropWorker("apply", jobs, self)
+        w.progress.connect(self._on_crop_progress)
+        w.cropped.connect(self._on_cropped)
+        w.failed.connect(self._on_crop_failed)
+        w.finished.connect(lambda: (self.crop_btn.setEnabled(True), self.log_output.append(
+            '<span style="color:#2e7d32;">Auto Crop: done.</span>')))
+        self._crop_worker = w
+        w.start()
+
+    def _on_crop_progress(self, recon, done, total):
+        pct = int(100 * done / max(1, total)) // 25 * 25
+        if self._crop_progress_shown.get(recon) != pct and pct < 100:
+            self._crop_progress_shown[recon] = pct
+            self.log_output.append(
+                f'<span style="color:#888;">Auto Crop: {os.path.basename(recon)} {pct} %</span>')
+
+    def _on_cropped(self, proj, recon, shape):
+        self.log_output.append(
+            f'<span style="color:#2e7d32;">Auto Crop: {os.path.basename(recon)} → '
+            f'{shape[0]}×{shape[1]}×{shape[2]}</span>')
+        row = self._find_row_by_filepath(proj)
+        info = self._resolve_full_recon(self.data_path.text().strip(),
+                                        os.path.splitext(os.path.basename(proj))[0])
+        if row is not None and info['kind'] and info['range'] is not None:
+            n1, n2 = info['range']
+            self._update_row(row=row, color='green', status=f"Full {n1}-{n2}")
+
     def _blocked_auto_values(self):
         """Values that came from detection rather than being typed by the
         user — the Geometry field holding one of these is auto-filled."""
@@ -7296,6 +7706,26 @@ class TomoGUI(QWidget):
             if tok == flag:
                 return cmd[i + 1]
         return None
+
+    def _wrap_auto_rows(self, cmd, machine="Local"):
+        """With *Auto rows* ticked, run full reconstructions through
+        ``tomogui-cli autorows --``: the sample rows are found from the
+        first projection and the full reconstruction gets --start-row /
+        --end-row."""
+        box = getattr(self, "auto_rows_box", None)
+        if (box is None or not box.isChecked() or not cmd
+                or self._cmd_exe(cmd) != "tomocupy"
+                or self._cmd_value(cmd, "--reconstruction-type") != "full"):
+            return cmd
+        exe = "tomogui-cli"
+        if machine == "Local":
+            local = os.path.join(os.path.dirname(sys.executable), "tomogui-cli")
+            if os.path.exists(local):
+                exe = local
+        self.log_output.append(
+            '<span style="color:#2e7d32;">Auto rows: sample rows from the first '
+            'projection ([autorows] lines in the output).</span>')
+        return [exe, "autorows", "--"] + list(cmd)
 
     def _warn_recon_ignored(self, cmd):
         """Warn when ``tomocupy recon`` is given settings it discards.

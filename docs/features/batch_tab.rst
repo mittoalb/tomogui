@@ -151,6 +151,13 @@ grouping (``^(.*?)[._-]*(\d+)$``):
    :alt: Fix COR Outliers confirmation
    :align: center
 
+Auto Crop
+---------
+
+Crops the empty volume around the sample in the full reconstructions of
+the checked rows, after reviewing each box on the viewer planes. See
+:ref:`auto-crop` for the method and the file changes.
+
 Auto-skip undersized files
 --------------------------
 

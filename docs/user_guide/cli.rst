@@ -48,6 +48,19 @@ Commands
    ``--slices`` with ``--out`` to save PNGs, ``--info`` / ``--stats`` for
    metadata and statistics, ``--interactive`` for the viewer window.
 
+``crop <targets…>``
+   Crop the empty volume around the sample in full reconstructions, in
+   place (see :ref:`auto-crop`). Targets can be full-recon ``.h5`` files
+   or TIFF folders, projection ``.h5`` files (their full reconstruction
+   is used) or a data folder. ``--dry-run`` only reports the boxes,
+   ``--png DIR`` saves a preview of each, ``--threshold`` / ``--margin``
+   tune detection, ``--yes`` crops without asking per file.
+
+``autorows [--margin N] [--dry-run] -- tomocupy recon --reconstruction-type full …``
+   Run a full reconstruction on the sample rows only, found from the first
+   projection, with ``--start-row`` / ``--end-row`` (see :ref:`auto-rows`).
+   ``--dry-run`` only reports the rows.
+
 ``tomolog <file>``
    Upload a reconstruction to TomoLog (``--beamline``, ``--cloud``,
    ``--auto-contrast``, …).
@@ -105,6 +118,10 @@ Examples
    # Full-range AI COR search, then Full
    tomogui-cli ai-full /data/session/scan0001.h5 --gpu 0 \
        --ai-search-method full --model /path/fine_v2.pt --bin-model /path/epoch_26.pt
+
+   # Preview crop boxes for every full reconstruction of a folder, then crop
+   tomogui-cli crop /data/session --dry-run --png /tmp/crop_previews
+   tomogui-cli crop /data/session --yes
 
    # Batch: AI then Full on every file in a folder
    tomogui-cli batch --data-folder /data/session --phases ai,full \

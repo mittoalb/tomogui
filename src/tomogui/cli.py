@@ -35,10 +35,13 @@ Anything the CLI doesn't cover directly can be reached by importing
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import sys
 from pathlib import Path
+
+import numpy as np
 
 from . import headless as H
 
@@ -533,6 +536,94 @@ def _add_ai_args(p):
                    help="tomocupy --ai-search-method (default: fine)")
 
 
+def _crop_targets(targets: list[str]) -> list[str]:
+    """Resolve CLI targets to full-reconstruction paths: a full-recon .h5 or
+    TIFF directory is used as is; a projection .h5 resolves to its full
+    reconstruction in ``<data folder>_rec``; a folder of projection files
+    expands to every file that has one."""
+    out = []
+    for t in targets:
+        t = os.path.abspath(t)
+        if os.path.isdir(t) and not H._recon_tiffs(t):
+            projs = sorted(p for p in glob.glob(os.path.join(t, "*.h5"))
+                           if not p.endswith("_rec.h5"))
+        elif os.path.isdir(t) or t.endswith("_rec.h5"):
+            out.append(t)
+            continue
+        else:
+            projs = [t]
+        for p in projs:
+            info = H.resolve_full_recon(os.path.dirname(p), p)
+            if info["kind"] == "h5":
+                out.append(info["h5_path"])
+            elif info["kind"] == "tiff":
+                out.append(os.path.dirname(info["tiff_files"][0]))
+            elif len(projs) == 1:
+                print(f"no full reconstruction for {p}", file=sys.stderr)
+    return out
+
+
+def cmd_crop(args) -> int:
+    recons = _crop_targets(args.targets)
+    if not recons:
+        _die("nothing to crop")
+    rows, rc = [], 0
+    for r in recons:
+        try:
+            smp = H.sample_recon_volume(r)
+        except Exception as e:
+            print(f"{r}: {e}", file=sys.stderr)
+            rc = 1
+            continue
+        res = H.crop_box_from_sample(smp, args.threshold, args.margin)
+        nbytes = int(np.prod(res["shape"])) * np.dtype(smp["info"]["dtype"]).itemsize
+        noop = H.crop_is_noop(res["box"], res["shape"])
+        if res.get("empty"):
+            print(f"{os.path.basename(r.rstrip('/'))}: volume is empty (all zeros)")
+        row = {"recon": r, "shape": list(res["shape"]), "empty": res.get("empty", False),
+               "box": {a: list(v) for a, v in res["box"].items()},
+               "keep": round(res["keep"], 4),
+               "frees_gb": 0.0 if noop else round(nbytes * (1 - res["keep"]) / 1e9, 2)}
+        if args.png:
+            os.makedirs(args.png, exist_ok=True)
+            row["png"] = H.save_crop_preview_png(
+                res, smp, os.path.join(args.png, os.path.basename(r.rstrip("/")) + "_crop.png"))
+        if not args.json:
+            b = res["box"]
+            print(f"{os.path.basename(r.rstrip('/'))}: keep z {b['z'][0]}-{b['z'][1]} "
+                  f"y {b['y'][0]}-{b['y'][1]} x {b['x'][0]}-{b['x'][1]} "
+                  f"({res['keep'] * 100:.0f} %, frees {row['frees_gb']} GB)")
+        if not args.dry_run and not noop:
+            if not args.yes:
+                ans = input(f"  crop {r} in place? [y/N] ").strip().lower()
+                if ans != "y":
+                    row["cropped"] = False
+                    rows.append(row)
+                    continue
+            try:
+                row["new_shape"] = list(H.apply_crop(r, res["box"]))
+                row["cropped"] = True
+            except Exception as e:
+                print(f"{r}: crop failed: {e}", file=sys.stderr)
+                row["cropped"] = False
+                rc = 1
+        rows.append(row)
+    if args.json:
+        _emit(rows, as_json=True)
+    return rc
+
+
+def cmd_autorows(args) -> int:
+    cmd = list(args.tomocupy)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd or os.path.basename(cmd[0]) != "tomocupy":
+        _die("expected a tomocupy command after --")
+    if H._cmd_get(cmd, "--reconstruction-type") != "full":
+        return __import__("subprocess").run(cmd).returncode   # only full recons are trimmed
+    return H.run_autorows(cmd, margin=args.margin, dry_run=args.dry_run)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="tomogui-cli",
@@ -680,6 +771,44 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s.add_argument("--quiet", action="store_true")
     s.set_defaults(func=cmd_view)
+
+    # crop
+    s = sub.add_parser(
+        "crop",
+        help="Crop the empty volume around the sample in full reconstructions "
+             "(in place)")
+    s.add_argument("targets", nargs="+",
+                   help="Full-recon .h5 / TIFF dir, projection .h5 (uses its "
+                        "full recon), or a data folder")
+    s.add_argument("--threshold", type=float, default=0.45,
+                   help="Density threshold as a fraction of the dense material "
+                        "(default 0.45; higher leaves out holders/glue, lower "
+                        "keeps fainter material)")
+    s.add_argument("--margin", type=int, default=32,
+                   help="Voxels kept around the sample (default 32)")
+    s.add_argument("--dry-run", action="store_true",
+                   help="Only report the crop boxes")
+    s.add_argument("--yes", action="store_true",
+                   help="Crop without asking for each file")
+    s.add_argument("--png", metavar="DIR",
+                   help="Save a preview PNG of each box to DIR")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_crop)
+
+    # autorows
+    s = sub.add_parser(
+        "autorows",
+        help="Run a full tomocupy reconstruction on the sample rows only "
+             "(found from the first projection, then --start-row/--end-row)",
+        description="Usage: tomogui-cli autorows [options] -- tomocupy recon "
+                    "--reconstruction-type full --file-name F --rotation-axis C ...")
+    s.add_argument("--margin", type=int, default=64,
+                   help="Rows kept above and below the sample (default 64)")
+    s.add_argument("--dry-run", action="store_true",
+                   help="Report the rows, don't reconstruct")
+    s.add_argument("tomocupy", nargs=argparse.REMAINDER,
+                   help="-- followed by the full tomocupy command")
+    s.set_defaults(func=cmd_autorows)
 
     # tomolog
     s = sub.add_parser("tomolog", help="Upload a reconstruction to tomolog")
