@@ -673,25 +673,25 @@ def _cmd_get(cmd: list[str], flag: str):
     return None
 
 
-def rows_from_projection(proj_file: str, margin: int = 64, k: float = 6.0,
-                         block: int = 4, full_binning: int = 0) -> tuple | None:
-    """Sample rows ``(start, end)`` (end exclusive) from the first projection
-    of ``proj_file``. ``None`` means keep every row (nothing found, sample
-    spans the height, or no flat field to normalise with)."""
+def _projection_objects(proj_file: str, index: int = 0, k: float = 6.0,
+                        block: int = 4) -> dict | None:
+    """Detect the sample in projection ``index`` (flat / dark normalised with
+    the first flat and dark, as View Data shows it). Returns the background-
+    removed attenuation ``r`` (block-averaged), the kept objects as
+    ``(z0, z1, c0, c1)`` in block units — each grown up and down so faint
+    edges are kept — the label image and kept label ids, or ``None``."""
     from scipy import ndimage as ndi
     with h5py.File(proj_file, "r", locking=False) as f:
         d = f["/exchange/data"]
         if "/exchange/data_white" not in f or f["/exchange/data_white"].shape[0] == 0:
             return None
         n_rows = int(d.shape[1])
-        # Same frames as View Data's normalised view: first projection,
-        # first flat, first dark.
         flat = f["/exchange/data_white"][0].astype(np.float32)
         if "/exchange/data_dark" in f and f["/exchange/data_dark"].shape[0] > 0:
             dark = f["/exchange/data_dark"][0].astype(np.float32)
         else:
             dark = np.zeros_like(flat)
-        proj = d[0].astype(np.float32)
+        proj = d[index].astype(np.float32)
     att = -np.log(np.clip((proj - dark) / np.maximum(flat - dark, 1e-3), 1e-3, None))
     ny, nx = att.shape[0] // block, att.shape[1] // block
     a = att[:ny * block, :nx * block].reshape(ny, block, nx, block).mean(axis=(1, 3))
@@ -714,7 +714,7 @@ def rows_from_projection(proj_file: str, margin: int = 64, k: float = 6.0,
     # can eat the faint edge of a particle; grow each object up and down in
     # its own columns while the signal stays above a lower threshold.
     low = r > max(k / 2 * noise, 0.08 * peak)
-    spans = []
+    boxes, ids = [], []
     for i in np.flatnonzero(sizes >= max(100, 0.002 * sizes.max())):
         (z0, z1), (c0, c1) = (objs[i][0].start, objs[i][0].stop), (objs[i][1].start, objs[i][1].stop)
         if z1 - z0 > 0.8 * ny and c1 - c0 < 0.08 * nx:   # tall thin holder residue
@@ -726,15 +726,58 @@ def rows_from_projection(proj_file: str, margin: int = 64, k: float = 6.0,
             z0 -= 1
         while z1 < ny and rows_on[z1]:
             z1 += 1
-        spans.append((z0 * block, z1 * block))
-    if not spans:
+        boxes.append((z0, z1, c0, c1))
+        ids.append(i + 1)
+    if not boxes:
         return None
+    return {"r": r, "lab": lab, "ids": ids, "boxes": boxes, "block": block,
+            "n_rows": n_rows}
+
+
+def rows_from_projection(proj_file: str, margin: int = 64, k: float = 6.0,
+                         block: int = 4, full_binning: int = 0) -> tuple | None:
+    """Sample rows ``(start, end)`` (end exclusive) from the first projection
+    of ``proj_file``. ``None`` means keep every row (nothing found, sample
+    spans the height, or no flat field to normalise with)."""
+    o = _projection_objects(proj_file, 0, k, block)
+    if o is None:
+        return None
+    n_rows = o["n_rows"]
     step = 2 ** full_binning
-    start = max(0, (min(s[0] for s in spans) - margin) // step * step)
-    end = min(n_rows, -(-(max(s[1] for s in spans) + margin) // step) * step)
+    start = max(0, (min(b[0] for b in o["boxes"]) * block - margin) // step * step)
+    end = min(n_rows, -(-(max(b[1] for b in o["boxes"]) * block + margin) // step) * step)
     if end - start >= n_rows or end <= start:
         return None
     return int(start), int(end)
+
+
+def nsino_from_projections(proj_file: str, k: float = 6.0, block: int = 4) -> float | None:
+    """Try slice position (tomocupy ``--nsino``, a fraction of the height)
+    at the row with the most sample, from the projections at 0 and 90
+    degrees: the sample signal inside the detected objects (holders and
+    faint material excluded) is summed per row over both views and the
+    maximum is taken. ``None`` when no sample is found."""
+    from scipy import ndimage as ndi
+    with h5py.File(proj_file, "r", locking=False) as f:
+        nproj = int(f["/exchange/data"].shape[0])
+        if "/exchange/theta" in f and f["/exchange/theta"].shape[0] == nproj:
+            theta = f["/exchange/theta"][:].astype(np.float64)
+            i90 = int(np.argmin(np.abs((theta - theta[0]) - 90.0)))
+        else:
+            i90 = nproj // 2      # 0-180 degree scan without theta
+    profile, n_rows = None, None
+    for idx in sorted({0, i90}):
+        o = _projection_objects(proj_file, idx, k, block)
+        if o is None:
+            continue
+        kept = np.isin(o["lab"], o["ids"])
+        prof = np.where(kept, np.clip(o["r"], 0, None), 0).sum(axis=1)
+        profile = prof if profile is None else profile + prof
+        n_rows = o["n_rows"]
+    if profile is None or not profile.any():
+        return None
+    row = (int(np.argmax(ndi.gaussian_filter1d(profile, 3))) + 0.5) * block
+    return round(float(min(max(row / max(1, n_rows - 1), 0.0), 1.0)), 4)
 
 
 def run_autorows(cmd: list[str], margin: int = 64, dry_run: bool = False,

@@ -103,6 +103,26 @@ Geometry tab; a value you type there yourself is used for every dataset.
 **CamRot** estimates the camera tilt from AI CORs at two heights (see
 :doc:`ai_reco`).
 
+.. _auto-nsino:
+
+Auto nsino
+----------
+
+Tick **Auto nsino** (on the Try row) to put the Try slice where the sample is
+instead of at mid-height. Before every try reconstruction — *Try*, *AI Reco*,
+*Batch Try* and *Batch AI Reco* — the projections at 0 and 90 degrees are read
+with the first flat and dark, the sample is detected in each the same way as
+for Auto rows (holders entering from the side and faint material ignored),
+the sample signal is summed per row over both views, and the row with the
+most sample is passed as ``--nsino``. The AI COR search uses that slice too.
+
+- Takes about a second per file (cached afterwards).
+- A ``--nsino`` ticked on the Reconstruction tab is respected, as is the
+  one CamRot sets.
+- If no isolated sample is found (e.g. it fills the field), the default
+  ``--nsino 0.5`` is kept.
+- The value used is logged as ``Auto nsino: <file> → --nsino <value>``.
+
 .. _auto-rows:
 
 Auto rows

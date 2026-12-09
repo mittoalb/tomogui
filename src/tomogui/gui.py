@@ -69,7 +69,7 @@ from .hdf5_viewer import HDF5ImageDividerDialog
 from .batch_progress_window import ProgressWindow, JobQueueWindow
 from .headless import (detect_blocked_views, format_blocked_views,
                        sample_recon_volume, crop_box_from_sample, crop_is_noop,
-                       apply_crop)
+                       apply_crop, nsino_from_projections)
 from .claude_panel import ClaudePanel
 
 
@@ -484,6 +484,18 @@ class TomoGUI(QWidget):
                               "Model paths are configured on the AI COR tab.")
         try_ai_btn.clicked.connect(self.try_ai_reconstruction)
         single_ops.addWidget(try_ai_btn)
+        self.auto_nsino_box = QCheckBox("Auto nsino")
+        self.auto_nsino_box.setStyleSheet("QCheckBox { font-size: 10.5pt; }")
+        self.auto_nsino_box.setToolTip(
+            "Put the Try slice where the sample is: before every try "
+            "reconstruction (Try, AI Reco, Batch Try, Batch AI) the "
+            "projections at 0 and 90 degrees are read (flat/dark "
+            "normalised), the row with the most sample is found (holders and "
+            "faint material ignored) and passed as --nsino. Takes about a "
+            "second. A --nsino ticked on the Reconstruction tab is respected; "
+            "if no sample is found the default (0.5) is kept."
+        )
+        single_ops.addWidget(self.auto_nsino_box)
         single_ops.addStretch(1)
         clear_log_btn = QPushButton(" Clear Log ")
         clear_log_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
@@ -3714,6 +3726,7 @@ class TomoGUI(QWidget):
             "cuda_full":       self.cuda_full_box.value(),
             "use_conf":        self.use_conf_box.isChecked(),
             "auto_rows":       self.auto_rows_box.isChecked(),
+            "auto_nsino":      self.auto_nsino_box.isChecked(),
             "config_try":      self.config_editor_try.toPlainText(),
             "config_full":     self.config_editor_full.toPlainText(),
         }
@@ -3745,6 +3758,7 @@ class TomoGUI(QWidget):
             self.cuda_full_box.setValue(int(params.get("cuda_full", 0)))
             self.use_conf_box.setChecked(bool(params.get("use_conf", False)))
             self.auto_rows_box.setChecked(bool(params.get("auto_rows", False)))
+            self.auto_nsino_box.setChecked(bool(params.get("auto_nsino", False)))
             self.config_editor_try.setPlainText(params.get("config_try", ""))
             self.config_editor_full.setPlainText(params.get("config_full", ""))
             for tab_key, widget_dict in [
@@ -4335,6 +4349,7 @@ class TomoGUI(QWidget):
         cmd = self._inject_recon_folder(cmd, proj_file=proj_file)
         cmd = self._inject_blocked_views(cmd)
         self._warn_recon_ignored(cmd)
+        cmd = self._inject_auto_nsino(cmd)
         cmd = self._wrap_auto_rows(cmd)
 
         scan_id = None
@@ -5214,6 +5229,7 @@ class TomoGUI(QWidget):
         cmd = self._inject_recon_folder(cmd, proj_file=self._cmd_value(cmd, "--file-name"))
         cmd = self._inject_blocked_views(cmd)
         self._warn_recon_ignored(cmd)
+        cmd = self._inject_auto_nsino(cmd)
         cmd = self._wrap_auto_rows(cmd, machine)
         if machine == "Local":
             return cmd
@@ -7706,6 +7722,40 @@ class TomoGUI(QWidget):
             if tok == flag:
                 return cmd[i + 1]
         return None
+
+    def _inject_auto_nsino(self, cmd):
+        """With *Auto nsino* ticked, give a try reconstruction the --nsino of
+        the row with the most sample (from the 0 and 90 degree projections).
+        A --nsino already in the command (Reconstruction tab, CamRot) wins."""
+        box = getattr(self, "auto_nsino_box", None)
+        if (box is None or not box.isChecked() or not cmd
+                or self._cmd_exe(cmd) != "tomocupy"
+                or self._cmd_value(cmd, "--reconstruction-type") != "try"
+                or "--nsino" in cmd):
+            return cmd
+        fn = self._cmd_value(cmd, "--file-name")
+        if not fn:
+            return cmd
+        cache = self.__dict__.setdefault("_auto_nsino_cache", {})
+        try:
+            key = (os.path.normpath(fn), os.path.getmtime(fn))
+            if key not in cache:
+                cache[key] = nsino_from_projections(fn)
+            ns = cache[key]
+        except Exception as e:
+            self.log_output.append(
+                f'<span style="color:orange;">Auto nsino: {os.path.basename(fn)}: {e}; '
+                f'keeping the default</span>')
+            return cmd
+        if ns is None:
+            self.log_output.append(
+                f'<span style="color:#888;">Auto nsino: no isolated sample in '
+                f'{os.path.basename(fn)}; keeping the default</span>')
+            return cmd
+        self.log_output.append(
+            f'<span style="color:#2e7d32;">Auto nsino: {os.path.basename(fn)} → '
+            f'--nsino {ns}</span>')
+        return list(cmd) + ["--nsino", str(ns)]
 
     def _wrap_auto_rows(self, cmd, machine="Local"):
         """With *Auto rows* ticked, run full reconstructions through
