@@ -196,6 +196,31 @@ Check the install mode with::
 
 Editable installs show ``"editable": true`` inside ``dir_info``.
 
+Remote use in a web browser
+---------------------------
+
+``scripts/tomogui_web.sh`` runs TomoGUI in a password-protected TigerVNC
+virtual desktop and serves it as a web page over HTTPS (noVNC +
+websockify), so it can be used from any computer on the APS VPN with only a
+browser:
+
+.. code-block:: bash
+
+   vncpasswd                          # once: set the VNC password
+   scripts/tomogui_web.sh start       # prints the URL
+   # browser: https://<reconstruction machine>:6080/vnc.html
+   #          accept the self-signed certificate, enter the VNC password
+   scripts/tomogui_web.sh stop        # when done (also: status)
+
+One-time setup in ``~/opt/novnc`` (no root): websockify
+(``pip install --target ~/opt/novnc/pylib websockify``), the noVNC release
+unpacked as ``~/opt/novnc/noVNC``, and a self-signed certificate
+(``self.pem`` / ``self.key``, made with ``openssl req -x509``). The VNC port
+itself only accepts local connections; the page is reachable by anyone on
+the APS network / VPN who has the password, so use a strong one and stop the
+session when done. Port and size: ``TOMOGUI_WEB_PORT`` (6080),
+``TOMOGUI_WEB_SIZE`` (1800x1050).
+
 Remote use (VNC)
 ----------------
 
