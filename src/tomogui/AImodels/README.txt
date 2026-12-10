@@ -6,8 +6,10 @@ Two DIFFERENT model checkpoints are consumed by the AI COR search:
                     Used by the single-stage inference_pipeline
                     (ai-search-method = fine), and also as the
                     final stage of the two-stage full search.
-                    Default location:
-                      <tomoguiAI env>/site-packages/tomogui/AImodels/fine_v2.pt
+                    Default location: this folder (src/tomogui/AImodels/
+                    fine_v2.pt in the repo); not git-tracked and not package
+                    data, so a regular `pip install .` reads it from the
+                    shared repo checkout.
 
     epoch_26.pt  -- FULL model (--bin-infer-model-path)
                     Used by the two-stage bin_inference_pipeline

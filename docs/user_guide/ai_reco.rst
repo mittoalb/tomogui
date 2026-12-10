@@ -68,16 +68,19 @@ The tab has two columns, one per model:
   depth and heads, windows, ``--bin-infer-cache-preprocessed``, and the
   same input / output options.
 
-Model paths are always sent; the other rows are opt-in via their
-checkbox. Default checkpoints are listed in
+Model paths and the two binning rows are always sent; the other rows are
+opt-in via their checkbox. The default FINE checkpoint is
+``src/tomogui/AImodels/fine_v2.pt`` in the repo (not tracked by git and not
+package data, so a regular install reads it from the shared checkout); see
 ``src/tomogui/AImodels/README.txt``.
 
 .. note::
 
    During the AI search TomoCuPy replaces ``--binning`` with
-   ``--infer-binning`` / ``--bin-infer-binning`` (both default 0, full
-   resolution). The Reconstruction tab's ``--binning`` does not speed up
-   the search; set these instead.
+   ``--infer-binning`` / ``--bin-infer-binning``. TomoGUI sends both as
+   ``1`` by default (half resolution, faster); set them to ``0`` on the AI
+   COR tab for a full-resolution search. The Reconstruction tab's
+   ``--binning`` does not change the search.
 
 ``recon`` vs ``recon_steps``
 ----------------------------

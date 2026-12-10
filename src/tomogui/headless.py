@@ -877,6 +877,10 @@ def apply_ai_cor(cmd: list[str], model_path: str,
         cmd = _strip_flag(cmd, f)
     if ai_search_method == "full" and "--bin-infer-bin-sizes" not in cmd:
         ai += FULL_SEARCH_DEFAULTS
+    # AI search at half resolution by default, as in the GUI
+    for f in ("--infer-binning", "--bin-infer-binning"):
+        if f not in cmd:
+            ai += [f, "1"]
     return cmd + ai
 
 

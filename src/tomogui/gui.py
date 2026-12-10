@@ -2723,13 +2723,21 @@ class TomoGUI(QWidget):
         # (FULL adds the feature-aggregator layers), so loading one as the
         # other crashes tomocupy out of the coarse stage before the fine
         # stage can run.
-        #   FINE  -- fine_v2.pt shipped with the tomoguiAI conda env.
+        #   FINE  -- fine_v2.pt in the repo's AImodels folder (the models
+        #            are not package data, so a regular `pip install .` does
+        #            not copy them: fall back to the shared repo checkout,
+        #            then to the old tomoguiAI env copy).
         #   FULL  -- epoch_26.pt in TANGS's training checkpoint tree
         #            (world-readable). Point this at a newer checkpoint when
         #            one becomes authoritative.
-        _default_fine_model = ("/home/beams/USERTXM/conda/anaconda/envs/"
-                               "tomoguiAI/lib/python3.11/site-packages/"
-                               "tomogui/AImodels/fine_v2.pt")
+        _fine_candidates = [
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "AImodels", "fine_v2.pt"),
+            "/home/beams/USERTXM/Software/tomogui/src/tomogui/AImodels/fine_v2.pt",
+            "/home/beams/USERTXM/conda/anaconda/envs/tomoguiAI/lib/python3.11/"
+            "site-packages/tomogui/AImodels/fine_v2.pt",
+        ]
+        _default_fine_model = next((c for c in _fine_candidates if os.path.exists(c)),
+                                   _fine_candidates[0])
         _default_full_model = ("/home/beams/TANGS/conda/tomocor_models/"
                                "2026_09_24-11_37_44-model_ViT-L-16-lr_2e-05-"
                                "b_2-j_4-p_amp/checkpoints/epoch_26.pt")
@@ -2868,11 +2876,13 @@ class TomoGUI(QWidget):
         # --infer-use-8bits / --bin-infer-use-8bits are not offered: tomocupy
         # declares them store_true with default True, so requantization is
         # always on and an unticked checkbox would not turn it off.
-        add_combo_f("--infer-binning", ["0", "1", "2", "3"], default="0",
+        add_combo_f("--infer-binning", ["0", "1", "2", "3"], default="1",
+                    include=False,
                     tip="Binning (2^n) used for the FINE AI search. tomocupy "
                         "swaps --binning for this value during the search, "
                         "so the Reconstruction tab's --binning does not "
-                        "apply here. Default 0 = full resolution.")
+                        "apply here. Default 1 (half resolution, faster); "
+                        "0 = full resolution.")
         # tomocupy's `list_of_floats` / `list_of_ints` CLI parsers want
         # bare comma-separated values — passing "[1,2,4]" is rejected with
         # `invalid list_of_floats value: '[1,2,4]'`. Placeholders & defaults
@@ -2970,10 +2980,12 @@ class TomoGUI(QWidget):
                     tip="Which cache the bin AI reads from.")
         add_spin_b("--bin-infer-seed-number", 0, 1_000_000, step=1, default=10,
                    tip="RNG seed for reproducibility (bin mode).")
-        add_combo_b("--bin-infer-binning", ["0", "1", "2", "3"], default="0",
+        add_combo_b("--bin-infer-binning", ["0", "1", "2", "3"], default="1",
+                    include=False,
                     tip="Binning (2^n) used for the coarse FULL search levels. "
                         "Like --infer-binning, it replaces --binning during "
-                        "the search. Default 0 = full resolution.")
+                        "the search. Default 1 (half resolution, faster); "
+                        "0 = full resolution.")
         add_check_b("--bin-infer-save-intermediate-data",
                     tip="Save per-slice bin predictions to range_predicts_all.npz.")
         # New in stang292/tomocupy@develop: cache the preprocessed stack so
