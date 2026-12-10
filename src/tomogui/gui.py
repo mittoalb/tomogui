@@ -338,6 +338,7 @@ class TomoGUI(QWidget):
         self._blocked_last_auto = None  # last value auto-filled into the Geometry field
         self._blocked_worker = None
         self._crop_worker = None
+        self._infer_ok = set()   # files whose batch AI job exited 0 this run
         self._crop_entries = []
         self._crop_review = None   # crop review state while the bar is shown
         self._crop_drawing = False
@@ -8462,6 +8463,25 @@ class TomoGUI(QWidget):
                     f'Row COR is used as the AI seed; the AI refines around it.</span>'
                 )
                 QApplication.processEvents()
+                # Remove every selected file's previous AI result up front: a
+                # job that is skipped (VRAM check, Stop) or fails must not
+                # leave last run's center_of_rotation.txt to be read as new.
+                self._infer_ok = set()
+                phase_b_start = time.time()
+                for fi in selected_files:
+                    pf = fi.get('path') or fi.get('file')
+                    if not pf:
+                        continue
+                    stale = os.path.join(self._recon_folder(data_folder), "try_center",
+                                         os.path.splitext(os.path.basename(pf))[0],
+                                         'center_of_rotation.txt')
+                    try:
+                        if os.path.exists(stale):
+                            os.remove(stale)
+                    except OSError as e:
+                        self.log_output.append(
+                            f'<span style="color:orange;"> could not remove old '
+                            f'{stale}: {e}</span>')
                 self._run_batch_with_queue(selected_files, recon_type='infer',
                                             num_gpus=num_gpus, machine=machine)
 
@@ -8487,11 +8507,27 @@ class TomoGUI(QWidget):
                     # `float(raw[-1].split()[-1])` here silently gave Phase
                     # C the smallest tied candidate (e.g. 807.5 instead of
                     # tomocupy's 818.25 mean on sample 724).
+                    if os.path.normpath(proj_file) not in self._infer_ok:
+                        failed_inf.append(basename)
+                        self.log_output.append(
+                            f'<span style="color:red;"> {basename}: AI job did not '
+                            f'complete in this run (skipped or failed); COR not '
+                            f'updated</span>'
+                        )
+                        continue
                     if not os.path.exists(cor_txt):
                         failed_inf.append(basename)
                         self.log_output.append(
                             f'<span style="color:red;"> {basename}: '
                             f'no center_of_rotation.txt</span>'
+                        )
+                        continue
+                    if os.path.getmtime(cor_txt) < phase_b_start - 5:
+                        failed_inf.append(basename)
+                        self.log_output.append(
+                            f'<span style="color:red;"> {basename}: '
+                            f'center_of_rotation.txt is from an earlier run; '
+                            f'COR not updated</span>'
                         )
                         continue
                     ai_cor = self._read_ai_cor_from_try_dir(proj_file)
@@ -8884,9 +8920,13 @@ class TomoGUI(QWidget):
                                 # write is done by a single clean pass at the
                                 # end of Phase B (see _batch_run_ai_selected)
                                 # so there's exactly one update path and no
-                                # stale-widget races.
+                                # stale-widget races. Phase B only trusts
+                                # center_of_rotation.txt of jobs recorded here.
                                 status_text = "Inferred"
                                 status_color = "#27ae60"
+                                ok_path = file_info.get("path") or file_info.get("file")
+                                if ok_path:
+                                    self._infer_ok.add(os.path.normpath(ok_path))
                             else:  # full
                                 # Check output directory for actual slice numbers
                                 status_text, status_color = self._get_full_recon_status(file_info["filename"])
