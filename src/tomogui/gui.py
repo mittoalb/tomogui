@@ -73,7 +73,8 @@ from .hdf5_viewer import HDF5ImageDividerDialog
 from .batch_progress_window import ProgressWindow, JobQueueWindow
 from .headless import (detect_blocked_views, format_blocked_views,
                        sample_recon_volume, crop_box_from_sample, crop_is_noop,
-                       apply_crop, nsino_from_projections)
+                       apply_crop, nsino_from_projections,
+                       rows_from_projection)
 from .claude_panel import ClaudePanel
 
 
@@ -4420,7 +4421,7 @@ class TomoGUI(QWidget):
         cmd = self._inject_blocked_views(cmd)
         self._warn_recon_ignored(cmd)
         cmd = self._inject_auto_nsino(cmd)
-        cmd = self._wrap_auto_rows(cmd)
+        cmd = self._inject_auto_rows(cmd)
 
         scan_id = None
         if proj_file:
@@ -5295,7 +5296,7 @@ class TomoGUI(QWidget):
         self.log_output.append(
             '<span style="color:green;">Unselect all files in table</span>')
 
-    def _get_batch_machine_command(self, cmd, machine):
+    def _get_batch_machine_command(self, cmd, machine, gpu_id=None):
         """
         Wrap command for remote execution via SSH if needed
 
@@ -5312,7 +5313,7 @@ class TomoGUI(QWidget):
         cmd = self._inject_blocked_views(cmd)
         self._warn_recon_ignored(cmd)
         cmd = self._inject_auto_nsino(cmd)
-        cmd = self._wrap_auto_rows(cmd, machine)
+        cmd = self._inject_auto_rows(cmd)
         if machine == "Local":
             return cmd
 
@@ -5335,12 +5336,18 @@ class TomoGUI(QWidget):
         remote_cmd = " ".join([f'"{a}"' if (" " in a or "[" in a) else a
                                for a in map(str, cmd)])
 
+        # The job's GPU and the NFS-safe HDF5 setting must be set on the
+        # remote side (env vars of the local ssh process do not travel).
+        env_vars = "HDF5_USE_FILE_LOCKING=FALSE"
+        if gpu_id is not None:
+            env_vars += f" CUDA_VISIBLE_DEVICES={int(gpu_id)}"
         # Wrap command with conda activation.
-        full_cmd = f"bash -l -c 'source ~/.bashrc && conda activate {conda_env} && {remote_cmd}'"
+        full_cmd = (f"bash -l -c 'source ~/.bashrc && conda activate {conda_env} && "
+                    f"export {env_vars} && {remote_cmd}'")
 
-        # Use SSH with terminal (-t) to execute the command on the remote machine
-        # -t forces pseudo-terminal allocation for better output handling
-        ssh_cmd = ["ssh", "-t", ssh_target, full_cmd]
+        # -tt forces a remote terminal even though QProcess has none, so
+        # stopping the job (killing ssh) also ends tomocupy on the remote host.
+        ssh_cmd = ["ssh", "-tt", ssh_target, full_cmd]
 
         self.log_output.append(f'<span style="color:gray;">SSH: {ssh_target} (env: {conda_env})</span>')
 
@@ -7839,25 +7846,37 @@ class TomoGUI(QWidget):
             f'--nsino {ns}</span>')
         return list(cmd) + ["--nsino", str(ns)]
 
-    def _wrap_auto_rows(self, cmd, machine="Local"):
-        """With *Auto rows* ticked, run full reconstructions through
-        ``tomogui-cli autorows --``: the sample rows are found from the
-        first projection and the full reconstruction gets --start-row /
-        --end-row."""
+    def _inject_auto_rows(self, cmd):
+        """With *Auto rows* ticked, give a full reconstruction --start-row /
+        --end-row around the sample, found from the first projection (about
+        half a second). Done here rather than on the reconstruction host, so
+        remote machines need nothing extra installed. Rows set by hand win."""
         box = getattr(self, "auto_rows_box", None)
         if (box is None or not box.isChecked() or not cmd
                 or self._cmd_exe(cmd) != "tomocupy"
-                or self._cmd_value(cmd, "--reconstruction-type") != "full"):
+                or self._cmd_value(cmd, "--reconstruction-type") != "full"
+                or "--start-row" in cmd or "--end-row" in cmd):
             return cmd
-        exe = "tomogui-cli"
-        if machine == "Local":
-            local = os.path.join(os.path.dirname(sys.executable), "tomogui-cli")
-            if os.path.exists(local):
-                exe = local
+        fn = self._cmd_value(cmd, "--file-name")
+        if not fn:
+            return cmd
+        try:
+            binning = int(self._cmd_value(cmd, "--binning") or 0)
+            rows = rows_from_projection(fn, full_binning=binning)
+        except Exception as e:
+            self.log_output.append(
+                f'<span style="color:orange;">Auto rows: {os.path.basename(fn)}: {e}; '
+                f'reconstructing all rows</span>')
+            return cmd
+        if rows is None:
+            self.log_output.append(
+                f'<span style="color:#888;">Auto rows: {os.path.basename(fn)}: sample '
+                f'fills the height; all rows</span>')
+            return cmd
         self.log_output.append(
-            '<span style="color:#2e7d32;">Auto rows: sample rows from the first '
-            'projection ([autorows] lines in the output).</span>')
-        return [exe, "autorows", "--"] + list(cmd)
+            f'<span style="color:#2e7d32;">Auto rows: {os.path.basename(fn)} → rows '
+            f'{rows[0]}-{rows[1]}</span>')
+        return list(cmd) + ["--start-row", str(rows[0]), "--end-row", str(rows[1])]
 
     def _warn_recon_ignored(self, cmd):
         """Warn when ``tomocupy recon`` is given settings it discards.
@@ -9251,7 +9270,7 @@ class TomoGUI(QWidget):
             # from the Reconstruction tab would silently override "ai").
             cmd = self._apply_ai_cor(cmd)
 
-            cmd = self._get_batch_machine_command(cmd, machine)
+            cmd = self._get_batch_machine_command(cmd, machine, gpu_id)
             p = QProcess(self)
             p.setProcessChannelMode(QProcess.SeparateChannels)
             p.readyReadStandardOutput.connect(
@@ -9403,7 +9422,7 @@ class TomoGUI(QWidget):
         self.log_output.append(f'{cmd}')    
 
         # <<< FIX: assign wrapped cmd (previously return value was ignored)
-        cmd = self._get_batch_machine_command(cmd, machine)  # <<< FIX
+        cmd = self._get_batch_machine_command(cmd, machine, gpu_id)
 
         # Check if user wants terminal window for remote jobs
         use_terminal = self.batch_use_terminal.isChecked() and machine != "Local"
