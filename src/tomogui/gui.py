@@ -53,6 +53,10 @@ if VISPY_AVAILABLE:
     if _is_ssh and not _has_vgl:
         print("SSH X11 forwarding detected: switching to pyqtgraph renderer (VisPy/OpenGL unavailable)")
         VISPY_AVAILABLE = False
+    # Qt's vnc / offscreen / webgl platforms give no OpenGL context either.
+    elif os.environ.get('QT_QPA_PLATFORM', 'xcb').split(':')[0] in ('vnc', 'offscreen', 'webgl', 'minimal'):
+        print("Non-X11 Qt platform: using the pyqtgraph renderer")
+        VISPY_AVAILABLE = False
 
 # PyQtGraph: pure-software renderer that works over SSH X11 forwarding
 try:

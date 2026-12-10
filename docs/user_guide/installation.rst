@@ -196,6 +196,30 @@ Check the install mode with::
 
 Editable installs show ``"editable": true`` inside ``dir_info``.
 
+Remote use (VNC)
+----------------
+
+TomoGUI can run on the reconstruction machine as a VNC server (Qt's built-in
+VNC platform) and be used from a remote computer, e.g. over the APS VPN:
+
+.. code-block:: bash
+
+   # on the reconstruction machine
+   scripts/tomogui_vnc.sh            # port 5999, 1800x1050; or: tomogui_vnc.sh PORT WxH
+   # on the remote computer
+   ssh -L 5999:localhost:5999 usertxm@<reconstruction machine>
+   # then open a VNC viewer on localhost:5999
+   # (macOS: Finder > Go > Connect to Server > vnc://localhost:5999)
+
+Qt's VNC server has **no password**, so always connect through the SSH
+tunnel. The image viewer uses the pyqtgraph renderer in this mode (no
+OpenGL). The script also works around two environment issues: it unsets
+``QT_QPA_PLATFORM_PLUGIN_PATH`` (set in ``~/.bashrc`` to another env's
+plugins) and preloads the env's ``libfreetype`` (PyQt5's vnc plugin otherwise
+fails with ``undefined symbol: FT_Get_Colorline_Stops``). Qt's ``webgl``
+platform does not work for TomoGUI: it supports only Qt Quick, not widget
+applications. NoMachine (``/usr/NX``) is an alternative with a desktop client.
+
 Troubleshooting
 ---------------
 
