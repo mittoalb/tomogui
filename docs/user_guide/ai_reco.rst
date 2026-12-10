@@ -55,6 +55,24 @@ different architectures and are **not interchangeable**.
    so bin sizes are fractions of the width. Both lists must have the same
    length and every count must be even. Needs **both** model paths.
 
+   Because level 1 spans the whole width around the seed, a FULL search is
+   always seeded at the **detector centre** (half the projection width),
+   whatever COR the row holds: every candidate lies on the detector, and a
+   previous wrong COR cannot steer the new search. FINE searches still use
+   the row COR as the seed.
+
+Quality gate
+------------
+
+TomoGUI passes ``--save-test-results`` and reads the final score ("Stage 2")
+from ``test_results.json`` in the try folder. Correct searches score about
+0.5 or more; failed ones (wrong coarse bin, centres off the detector) about
+0.1. A result below **min score** (AI COR tab, default 0.3) is reported as
+*AI uncertain (score)*: its COR is not written to the table or
+``rot_cen.json``, and AI Reco / Batch AI do not reconstruct that file. Set
+min score to 0 to disable the gate. ``tomogui-cli`` has the same gate
+(``--min-score``).
+
 AI COR tab
 ----------
 

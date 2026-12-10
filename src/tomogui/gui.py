@@ -1607,7 +1607,46 @@ class TomoGUI(QWidget):
         if (ai_search_method == "full" and self._cmd_subcommand(cmd) == "recon_steps"
                 and cache_flag not in cmd):
             cmd.append(cache_flag)
+        # FULL searches the whole detector width around the seed. Seeding at
+        # the detector centre keeps every candidate on the detector, and a
+        # previous (possibly wrong) COR can never steer the new search.
+        if ai_search_method == "full":
+            centre = self._detector_centre(self._cmd_value(cmd, "--file-name"))
+            if centre is not None:
+                cmd = self._strip_flag(cmd, "--rotation-axis") + ["--rotation-axis", f"{centre:g}"]
+        # Scores for the quality gate (test_results.json in the try folder).
+        if "--save-test-results" not in cmd:
+            cmd.append("--save-test-results")
         return cmd
+
+    @staticmethod
+    def _detector_centre(proj_file):
+        """Half the projection width of ``proj_file`` (None if unreadable)."""
+        try:
+            with h5py.File(proj_file, "r", locking=False) as f:
+                return float(f["/exchange/data"].shape[2]) / 2.0
+        except (OSError, KeyError, TypeError, IndexError):
+            return None
+
+    def _read_ai_score_from_try_dir(self, proj_file):
+        """Final AI score ('Stage 2') from the try folder's test_results.json,
+        or None when the file is missing / unreadable."""
+        data_folder = self.data_path.text().strip()
+        proj_name = os.path.splitext(os.path.basename(proj_file))[0]
+        path = os.path.join(self._recon_folder(data_folder), "try_center", proj_name,
+                            "test_results.json")
+        try:
+            with open(path) as fh:
+                return float(json.load(fh)["Stage 2"]["score"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _ai_score_ok(self, proj_file):
+        """(ok, score): False when the final AI score is below the AI COR
+        tab's minimum. A missing score (older tomocupy) is accepted."""
+        score = self._read_ai_score_from_try_dir(proj_file)
+        thr = self.ai_min_score.value() if hasattr(self, "ai_min_score") else 0.0
+        return (score is None or score >= thr), score
 
     def _cmd_subcommand(self, cmd):
         """tomocupy subcommand (recon / recon_steps) of ``cmd``, or None."""
@@ -2692,6 +2731,20 @@ class TomoGUI(QWidget):
             "below. One-level default avoids the known two-level sub-stage "
             "saturation on battery/NMC-style samples.")
         header_row.addWidget(method_combo)
+        min_lbl = QLabel("min score")
+        min_lbl.setToolTip("Quality gate for AI results.")
+        header_row.addWidget(min_lbl)
+        self.ai_min_score = QDoubleSpinBox()
+        self.ai_min_score.setRange(0.0, 1.0)
+        self.ai_min_score.setDecimals(2)
+        self.ai_min_score.setSingleStep(0.05)
+        self.ai_min_score.setValue(0.30)
+        self.ai_min_score.setToolTip(
+            "An AI COR whose final score (tomocupy's 'Stage 2' score) is below "
+            "this is marked 'AI uncertain': it is not written to the table / "
+            "rot_cen.json and the file is not reconstructed. Correct searches "
+            "score ~0.5 or more, failed ones ~0.1. 0 disables the gate.")
+        header_row.addWidget(self.ai_min_score)
         header_row.addStretch(1)
         host_layout.addLayout(header_row)
         # Register directly (no include checkbox) so _gather_ai_args emits it.
@@ -4656,12 +4709,13 @@ class TomoGUI(QWidget):
         data_folder = self.data_path.text().strip()
         proj_name = os.path.splitext(os.path.basename(proj_file))[0]
         try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
-        stale = os.path.join(try_dir, "center_of_rotation.txt")
-        if os.path.exists(stale):
-            try:
-                os.remove(stale)
-            except OSError:
-                pass
+        for stale in (os.path.join(try_dir, "center_of_rotation.txt"),
+                      os.path.join(try_dir, "test_results.json")):
+            if os.path.exists(stale):
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
 
         recon_way = self.recon_way_box.currentText()
         gpu = str(self.cuda_box_try.value())
@@ -4730,6 +4784,16 @@ class TomoGUI(QWidget):
               f'<span style="color:orange;">tomocupy did not produce '
                 f'center_of_rotation.txt in {try_dir}</span>'
             )
+            return
+        ok, score = self._ai_score_ok(proj_file)
+        if not ok:
+            self.log_output.append(
+              f'<span style="color:red;">AI uncertain for {os.path.basename(proj_file)}: '
+              f'COR {ai_cor:.2f} has score {score:.2f} (< {self.ai_min_score.value():.2f}); '
+              f'not saved, no Full reconstruction.</span>')
+            row = self._find_row_by_filepath(proj_file)
+            if row is not None:
+                self._update_row(row=row, color='red', status=f"AI uncertain ({score:.2f})")
             return
 
         ai_cor_str = f"{ai_cor:.2f}"
@@ -7972,6 +8036,11 @@ class TomoGUI(QWidget):
                 raise RuntimeError(
                     f"tomocupy at nsino={nsino} did not produce "
                     f"center_of_rotation.txt")
+            ok, score = self._ai_score_ok(proj_file)
+            if not ok:
+                raise RuntimeError(
+                    f"AI result at nsino={nsino} is uncertain (COR {ai_cor:.2f}, "
+                    f"score {score:.2f}); camera rotation not estimated")
             return ai_cor
 
         nsino_top, nsino_bottom = 0.1, 0.9
@@ -8472,12 +8541,13 @@ class TomoGUI(QWidget):
                     pf = fi.get('path') or fi.get('file')
                     if not pf:
                         continue
-                    stale = os.path.join(self._recon_folder(data_folder), "try_center",
-                                         os.path.splitext(os.path.basename(pf))[0],
-                                         'center_of_rotation.txt')
+                    tdir = os.path.join(self._recon_folder(data_folder), "try_center",
+                                        os.path.splitext(os.path.basename(pf))[0])
                     try:
-                        if os.path.exists(stale):
-                            os.remove(stale)
+                        for stale in (os.path.join(tdir, 'center_of_rotation.txt'),
+                                      os.path.join(tdir, 'test_results.json')):
+                            if os.path.exists(stale):
+                                os.remove(stale)
                     except OSError as e:
                         self.log_output.append(
                             f'<span style="color:orange;"> could not remove old '
@@ -8537,6 +8607,18 @@ class TomoGUI(QWidget):
                           f'<span style="color:red;"> {basename}: '
                             f'could not parse {cor_txt}</span>'
                         )
+                        continue
+
+                    ok, score = self._ai_score_ok(proj_file)
+                    if not ok:
+                        failed_inf.append(basename)
+                        self._set_status_by_filename(
+                            basename, f"AI uncertain ({score:.2f})", status_col=3,
+                            filename_col=1, color="red")
+                        self.log_output.append(
+                            f'<span style="color:red;"> {basename}: AI uncertain — COR '
+                            f'{ai_cor:.2f} has score {score:.2f} (< '
+                            f'{self.ai_min_score.value():.2f}); not written, no Full</span>')
                         continue
 
                     txt = f"{ai_cor:.2f}"
@@ -9104,12 +9186,13 @@ class TomoGUI(QWidget):
             data_folder = self.data_path.text().strip()
             proj_name = os.path.splitext(filename)[0]
             try_dir = os.path.join(self._recon_folder(data_folder), "try_center", proj_name)
-            stale = os.path.join(try_dir, "center_of_rotation.txt")
-            if os.path.exists(stale):
-                try:
-                    os.remove(stale)
-                except OSError:
-                    pass
+            for stale in (os.path.join(try_dir, "center_of_rotation.txt"),
+                          os.path.join(try_dir, "test_results.json")):
+                if os.path.exists(stale):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
 
             # Per-file COR seed: row first, top-bar fallback (same policy
             # as the try phase).

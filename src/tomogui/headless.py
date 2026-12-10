@@ -73,6 +73,7 @@ class Session:
     ai_search_method: str = "fine"
     gpu: int | None = None
     extra_args: list[str] = field(default_factory=list)
+    min_score: float = 0.3      # AI results scoring lower are not saved
 
     def __post_init__(self):
         self.data_folder = str(self.data_folder)
@@ -236,17 +237,27 @@ def read_ai_cor(data_folder: str, proj_file: str) -> float | None:
     return sum(vals) / len(vals) if vals else None
 
 
+def read_ai_score(data_folder: str, proj_file: str) -> float | None:
+    """Final AI score ('Stage 2') from ``try_center/{proj}/test_results.json``."""
+    p = os.path.join(try_dir_of(data_folder, proj_file), "test_results.json")
+    try:
+        with open(p) as f:
+            return float(json.load(f)["Stage 2"]["score"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def clear_stale_ai_cor(data_folder: str, proj_file: str) -> None:
     """Delete ``center_of_rotation.txt`` for a proj before a new AI run —
     tomocupy appends, so leftover values from a previous run would be
     averaged in by :func:`read_ai_cor`."""
-    p = os.path.join(try_dir_of(data_folder, proj_file),
-                     "center_of_rotation.txt")
-    if os.path.isfile(p):
-        try:
-            os.remove(p)
-        except OSError:
-            pass
+    for name in ("center_of_rotation.txt", "test_results.json"):
+        p = os.path.join(try_dir_of(data_folder, proj_file), name)
+        if os.path.isfile(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -925,8 +936,14 @@ def build_ai_try_cmd(proj_file: str, session: Session,
         raise ValueError("session.model_path must be set for AI COR")
     cmd = _base_cmd(proj_file, "try", session)
     cmd += ["--rotation-axis-auto", "auto"]
+    if session.ai_search_method == "full":
+        # whole-width search: seed at the detector centre so every candidate
+        # is on the detector and a previous COR cannot steer the search
+        centre = middle_of_width(proj_file)
+        seed = centre if centre is not None else seed
     if seed is not None:
         cmd += ["--rotation-axis", f"{float(seed):.6g}"]
+    cmd += ["--save-test-results"]
     cmd += list(session.extra_args)
     cmd = apply_ai_cor(cmd, session.model_path, session.ai_search_method,
                        session.bin_model_path)
@@ -1000,11 +1017,14 @@ def run_full(proj_file: str, cor: float, session: Session, *,
 
 def run_ai_cor(proj_file: str, session: Session, *,
                seed: float | None = None,
-               capture: bool = False) -> tuple[int, float | None]:
+               capture: bool = False,
+               min_score: float | None = None) -> tuple[int, float | None]:
     """Try + AI COR search in a single tomocupy call. Returns
     ``(exit_code, ai_cor_or_None)``. On success also persists the COR into
     ``rot_cen.json`` and returns the value read from
-    ``center_of_rotation.txt`` (tomocupy's AI writes it).
+    ``center_of_rotation.txt`` (tomocupy's AI writes it). A result whose
+    final score is below ``min_score`` is reported as uncertain and returned
+    as ``None`` (not saved).
     """
     if seed is None:
         seed = get_cor(session.data_folder, proj_file)
@@ -1016,6 +1036,12 @@ def run_ai_cor(proj_file: str, session: Session, *,
     if rc != 0:
         return rc, None
     cor_val = read_ai_cor(session.data_folder, proj_file)
+    score = read_ai_score(session.data_folder, proj_file)
+    min_score = session.min_score if min_score is None else min_score
+    if cor_val is not None and score is not None and score < min_score:
+        print(f"AI uncertain for {os.path.basename(proj_file)}: COR {cor_val:.2f} "
+              f"score {score:.2f} < {min_score:.2f}; not saved", file=sys.stderr)
+        return rc, None
     if cor_val is not None:
         set_cor(session.data_folder, proj_file, cor_val)
     return rc, cor_val
