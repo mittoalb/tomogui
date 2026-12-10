@@ -1593,6 +1593,8 @@ class TomoGUI(QWidget):
         strip_flags.update(f for f in tab_flags if f.startswith("--"))
         for flag in strip_flags:
             cmd = self._strip_flag(cmd, flag)
+        # ai_flags already carries --ai-search-method; don't repeat the tab's
+        tab_flags = self._strip_flag(tab_flags, "--ai-search-method")
         cmd = cmd + ai_flags + tab_flags
         # Under recon_steps every stage of a FULL search (level 1, level 2,
         # fine) otherwise re-reads and re-preprocesses the whole dataset —
