@@ -7,7 +7,7 @@
 #
 # Runs TomoGUI in a password-protected TigerVNC virtual desktop (Xvnc, VNC
 # port only on localhost) and serves it as a web page over HTTPS with noVNC /
-# websockify. Open https://<host>:6080/vnc.html, accept the self-signed
+# websockify. Open https://<host>:6080/, accept the self-signed
 # certificate once, enter the VNC password.
 #
 # One-time setup:
@@ -42,13 +42,13 @@ stop() {
 
 case "${1:-start}" in
     stop)   stop; exit 0 ;;
-    status) if running; then echo "Running: https://$(hostname -f):$(sed -n 5p "$STATE")/vnc.html"; else echo "Not running."; fi; exit 0 ;;
+    status) if running; then echo "Running: https://$(hostname -f):$(sed -n 5p "$STATE")/"; else echo "Not running."; fi; exit 0 ;;
     start)  ;;
     *)      echo "usage: $0 [start|stop|status]" >&2; exit 2 ;;
 esac
 
 if running; then
-    echo "Already running: https://$(hostname -f):$(sed -n 5p "$STATE")/vnc.html  (stop with: $0 stop)"
+    echo "Already running: https://$(hostname -f):$(sed -n 5p "$STATE")/  (stop with: $0 stop)"
     exit 1
 fi
 [ -f "$VNCPASS" ] || { echo "Set a VNC password first:  vncpasswd" >&2; exit 1; }
@@ -65,13 +65,34 @@ done
 RFB=$((5900 + D))
 mkdir -p "$LOGDIR"
 
+# Start page: open noVNC with the desktop resized to the browser window
+# (TigerVNC resizes the virtual screen; text stays sharp) and connect.
+cat > "$NOVNC/noVNC/index.html" <<'HTML'
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta http-equiv="refresh" content="0; url=vnc.html?resize=remote&autoconnect=true&reconnect=true&show_dot=true">
+<title>TomoGUI</title></head><body><a href="vnc.html?resize=remote&autoconnect=true&reconnect=true">Open TomoGUI</a></body></html>
+HTML
+# openbox: keep the TomoGUI main window maximized (it then follows every
+# resize); dialogs and other windows stay as they are.
+OBCFG="$LOGDIR/openbox-rc.xml"
+cat > "$OBCFG" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <applications>
+    <application title="TomoGUI" type="normal">
+      <maximized>yes</maximized>
+    </application>
+  </applications>
+</openbox_config>
+XML
+
 Xvnc ":$D" -geometry "$GEOM" -depth 24 -rfbauth "$VNCPASS" -rfbport "$RFB" \
      -localhost -SecurityTypes VncAuth -AlwaysShared >"$LOGDIR/xvnc.log" 2>&1 &
 XPID=$!
 sleep 2
 kill -0 $XPID 2>/dev/null || { echo "Xvnc failed, see $LOGDIR/xvnc.log" >&2; exit 1; }
 
-DISPLAY=":$D" openbox >"$LOGDIR/wm.log" 2>&1 &
+DISPLAY=":$D" openbox --config-file "$OBCFG" >"$LOGDIR/wm.log" 2>&1 &
 WPID=$!
 
 (
@@ -92,5 +113,5 @@ kill -0 $SPID 2>/dev/null || { echo "websockify failed, see $LOGDIR/websockify.l
 
 printf '%s\n' "$XPID" "$WPID" "$TPID" "$SPID" "$PORT" > "$STATE"
 echo "TomoGUI web session running (display :$D)."
-echo "Open:  https://$(hostname -f):$PORT/vnc.html   (accept the certificate, enter the VNC password)"
+echo "Open:  https://$(hostname -f):$PORT/   (accept the certificate, enter the VNC password)"
 echo "Stop:  $0 stop        Logs: $LOGDIR"

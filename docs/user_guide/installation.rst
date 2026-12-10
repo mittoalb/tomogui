@@ -208,7 +208,7 @@ browser:
 
    vncpasswd                          # once: set the VNC password
    scripts/tomogui_web.sh start       # prints the URL
-   # browser: https://<reconstruction machine>:6080/vnc.html
+   # browser: https://<reconstruction machine>:6080/  (screen follows the browser window)
    #          accept the self-signed certificate, enter the VNC password
    scripts/tomogui_web.sh stop        # when done (also: status)
 
