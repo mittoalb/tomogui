@@ -39,7 +39,18 @@ For each machine set:
 Then pick the machine in the *Machine* box and set **GPUs** to the number
 of GPUs to use on it. Each job runs as::
 
-   ssh -t user@host "bash -l -c 'source ~/.bashrc && conda activate <env> && tomocupy …'"
+   ssh -tt user@host "bash -l -c 'source ~/.bashrc && conda activate <env> && \
+       export HDF5_USE_FILE_LOCKING=FALSE CUDA_VISIBLE_DEVICES=<gpu> && tomocupy …'"
+
+- Each job gets its own GPU slot (``CUDA_VISIBLE_DEVICES=0 … N-1``) and the
+  NFS-safe HDF5 setting on the remote host.
+- ``-tt`` gives the remote command a terminal, so **Stop** / **Abort** also
+  ends tomocupy on the remote host.
+- Auto nsino and Auto rows are computed by TomoGUI before the job is sent,
+  so the remote env only needs TomoCuPy. Its TomoCuPy version is what runs:
+  the default ``tomoguiAI`` env must accept the options TomoGUI sends.
+- Only batch actions (Batch Try / Full / AI Reco) use the selected machine;
+  the single-file Try, Full and AI Reco buttons run where the GUI runs.
 
 Tick **Terminal** to open each remote job in its own ``xterm``.
 

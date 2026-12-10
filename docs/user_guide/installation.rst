@@ -218,8 +218,25 @@ unpacked as ``~/opt/novnc/noVNC``, and a self-signed certificate
 (``self.pem`` / ``self.key``, made with ``openssl req -x509``). The VNC port
 itself only accepts local connections; the page is reachable by anyone on
 the APS network / VPN who has the password, so use a strong one and stop the
-session when done. Port and size: ``TOMOGUI_WEB_PORT`` (6080),
+session when done. Port and starting size: ``TOMOGUI_WEB_PORT`` (6080),
 ``TOMOGUI_WEB_SIZE`` (1800x1050).
+
+**Screen size.** noVNC uses *remote resizing*: the virtual desktop takes the
+size of the browser window and the TomoGUI main window stays maximized, so
+text stays sharp. If the view is cropped:
+
+- reload the page with Ctrl+Shift+R (Cmd+Shift+R) to get the current noVNC
+  code;
+- in the noVNC side panel → ⚙ Settings, set *Scaling Mode* to *Remote
+  Resizing* (a setting saved in the browser earlier can override the
+  default), or open the plain ``https://<host>:6080/`` address;
+- TomoGUI's main window cannot shrink below 1050 × 598 pixels: enlarge the
+  browser window or go full screen (F11), or choose *Local Scaling* to
+  shrink the whole picture instead.
+
+The machine is behind the APS / Argonne firewall: from outside, connect the
+APS VPN first (or use an approved SSH gateway); do not expose it with
+tunnelling services.
 
 Remote use (VNC)
 ----------------

@@ -147,11 +147,13 @@ columns so faint edges are not cut. The full reconstruction then runs with
   height keeps every row.
 - Rows set by hand (``--start-row`` / ``--end-row`` on the Performance tab)
   are respected; if detection fails, every row is reconstructed.
-- The rows used appear as ``[autorows]`` lines in the job output (batch
-  log, or the terminal for single runs).
-- Try and AI COR searches are not affected.
-- For remote batch machines, ``tomogui-cli`` must be installed in the
-  remote conda env.
+- TomoGUI computes the rows itself before launching the job and logs them
+  as ``Auto rows: <file> → rows <start>-<end>``; nothing extra is needed on
+  remote batch machines.
+- Try and AI COR searches are not affected (see Auto nsino for those).
+- For the output file to contain only those rows, TomoCuPy needs the writer
+  fix on the ``autorows`` branch of ``mittoalb/tomocupy``; without it the
+  reconstruction is faster but the ``.h5`` keeps the full height.
 
 .. _auto-crop:
 
