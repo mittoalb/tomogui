@@ -4423,6 +4423,17 @@ class TomoGUI(QWidget):
         cmd = self._inject_auto_nsino(cmd)
         cmd = self._inject_auto_rows(cmd)
 
+        # Single-file Try / Full / AI Reco / CamRot go to the machine selected
+        # in the Batch controls, set up like a batch job (conda env, GPU,
+        # HDF5 setting, ssh -tt so Stop ends the remote process).
+        machine = self._selected_machine()
+        if machine != "Local" and self._cmd_exe(cmd) == "tomocupy":
+            self.log_output.append(
+                f'<span style="color:#1a8cff;">→ running on {machine}'
+                + (f', GPU {cuda_devices}' if cuda_devices is not None else '') + '</span>')
+            cmd = self._get_batch_machine_command(cmd, machine, gpu_id=cuda_devices)
+            cuda_devices = None      # set on the remote side, not for local ssh
+
         scan_id = None
         if proj_file:
             try:
@@ -4610,7 +4621,7 @@ class TomoGUI(QWidget):
         # cuda for tomocupy try — user-picked GPU (manual). One-shot VRAM
         # check before we spawn; refuse rather than OOM the reconstruction.
         gpu = str(self.cuda_box_try.value())
-        if not self._check_gpu_vram(int(gpu), "Local", os.path.basename(proj_file)):
+        if not self._check_gpu_vram(int(gpu), self._selected_machine(), os.path.basename(proj_file)):
             return
         #add check box for config, seperate from selecting parameters from GUI
         if self.use_conf_box.isChecked():
@@ -4726,7 +4737,7 @@ class TomoGUI(QWidget):
         recon_way = self.recon_way_box.currentText()
         gpu = str(self.cuda_box_try.value())
         # One-shot VRAM guard for the AI Reco (single-file, manual GPU).
-        if not self._check_gpu_vram(int(gpu), "Local", os.path.basename(proj_file)):
+        if not self._check_gpu_vram(int(gpu), self._selected_machine(), os.path.basename(proj_file)):
             return
         if self.use_conf_box.isChecked():
             self.log_output.append("You are using config file, only recon type, filename, rot axis from GUI")
@@ -5186,7 +5197,7 @@ class TomoGUI(QWidget):
             cor_method = self.cor_full_method.currentText()
             gpu = str(self.cuda_full_box.value())
             # One-shot VRAM guard (single-file Full, manual GPU pick).
-            if not self._check_gpu_vram(int(gpu), "Local", os.path.basename(proj_file)):
+            if not self._check_gpu_vram(int(gpu), self._selected_machine(), os.path.basename(proj_file)):
                 return
             cor_value = None
             if cor_method == "manual":
@@ -5295,6 +5306,14 @@ class TomoGUI(QWidget):
         # table meant 1000 identical log lines on a single click.
         self.log_output.append(
             '<span style="color:green;">Unselect all files in table</span>')
+
+    def _selected_machine(self):
+        """Machine chosen in the Batch controls ('Local' if none)."""
+        box = getattr(self, "batch_machine_box", None)
+        try:
+            return (box.currentText() or "Local") if box is not None else "Local"
+        except RuntimeError:
+            return "Local"
 
     def _get_batch_machine_command(self, cmd, machine, gpu_id=None):
         """
@@ -8886,6 +8905,21 @@ class TomoGUI(QWidget):
           '<span style="color:#888;">⚙️ Using current GUI tab settings for every file in this batch.</span>'
         )
 
+        # A running queue owns one machine's GPU slots: jobs for another
+        # machine cannot share them (they would wait for, and be numbered by,
+        # the first machine's GPUs).
+        if self.batch_running and machine != getattr(self, "batch_current_machine", machine):
+            self.log_output.append(
+                f'<span style="color:red;">A batch is running on '
+                f'{self.batch_current_machine}; these {len(selected_files)} job(s) for '
+                f'{machine} were not added. Wait for it to finish or Stop it, then '
+                f'start again.</span>')
+            QMessageBox.warning(
+                self, "Batch running",
+                f"A batch is running on {self.batch_current_machine}.\n"
+                f"Wait for it to finish or Stop it before starting jobs on {machine}.")
+            return
+
         jobs_to_add = [(f, recon_type, machine) for f in selected_files]
 
         # Mark all jobs as queued
@@ -8951,7 +8985,7 @@ class TomoGUI(QWidget):
                 try:
                     self._set_status_by_filename(
                         os.path.basename(file_info["filename"]),
-                        f"Running on GPU {gpu_id}",
+                        f"Running on {job_machine} GPU {gpu_id}",
                         status_col=3,
                         filename_col=1,
                         color="yellow"

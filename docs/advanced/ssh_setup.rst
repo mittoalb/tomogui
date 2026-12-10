@@ -49,8 +49,13 @@ of GPUs to use on it. Each job runs as::
 - Auto nsino and Auto rows are computed by TomoGUI before the job is sent,
   so the remote env only needs TomoCuPy. Its TomoCuPy version is what runs:
   the default ``tomoguiAI`` env must accept the options TomoGUI sends.
-- Only batch actions (Batch Try / Full / AI Reco) use the selected machine;
-  the single-file Try, Full and AI Reco buttons run where the GUI runs.
+- Every reconstruction goes to the selected machine: batch actions and the
+  single-file Try, Full, AI Reco and CamRot (with the Try / Full GPU box as
+  the GPU). The log shows ``→ running on <machine>, GPU <n>`` and batch rows
+  show ``Running on <machine> GPU <n>``.
+- One batch queue runs on one machine. While it runs, batch jobs for another
+  machine are refused (wait or Stop first); jobs for the same machine are
+  added to the queue.
 
 Tick **Terminal** to open each remote job in its own ``xterm``.
 

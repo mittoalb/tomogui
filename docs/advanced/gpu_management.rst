@@ -8,7 +8,7 @@ Single-file mode
 ----------------
 
 The Try and Full rows on the Main tab each have a **GPU** box with the
-CUDA device index. Try and AI Reco use the Try GPU; Full uses the Full
+CUDA device index (on the machine selected in the Batch controls). Try and AI Reco use the Try GPU; Full uses the Full
 GPU. CamRot does not set ``CUDA_VISIBLE_DEVICES`` and runs on whatever
 GPU TomoCuPy picks by default.
 
