@@ -72,6 +72,8 @@ cat > "$NOVNC/noVNC/index.html" <<'HTML'
 <meta http-equiv="refresh" content="0; url=vnc.html?resize=remote&autoconnect=true&reconnect=true&show_dot=true">
 <title>TomoGUI</title></head><body><a href="vnc.html?resize=remote&autoconnect=true&reconnect=true">Open TomoGUI</a></body></html>
 HTML
+# Same default when vnc.html is opened directly (bookmark / history).
+sed -i "s/UI.initSetting('resize', 'off');/UI.initSetting('resize', 'remote');/" "$NOVNC/noVNC/app/ui.js"
 # openbox: keep the TomoGUI main window maximized (it then follows every
 # resize); dialogs and other windows stay as they are.
 OBCFG="$LOGDIR/openbox-rc.xml"
