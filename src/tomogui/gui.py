@@ -2738,12 +2738,13 @@ class TomoGUI(QWidget):
         self.ai_min_score.setRange(0.0, 1.0)
         self.ai_min_score.setDecimals(2)
         self.ai_min_score.setSingleStep(0.05)
-        self.ai_min_score.setValue(0.30)
+        self.ai_min_score.setValue(0.0)
         self.ai_min_score.setToolTip(
-            "An AI COR whose final score (tomocupy's 'Stage 2' score) is below "
-            "this is marked 'AI uncertain': it is not written to the table / "
-            "rot_cen.json and the file is not reconstructed. Correct searches "
-            "score ~0.5 or more, failed ones ~0.1. 0 disables the gate.")
+            "Optional quality gate: an AI COR whose final score (tomocupy's "
+            "'Stage 2' score) is below this is marked 'AI uncertain' — not "
+            "written to the table / rot_cen.json, no Full reconstruction. Off "
+            "(0) by default: on test scans correct results scored as low as "
+            "0.09, so the score does not reliably separate good from bad.")
         header_row.addWidget(self.ai_min_score)
         header_row.addStretch(1)
         host_layout.addLayout(header_row)
@@ -4810,7 +4811,8 @@ class TomoGUI(QWidget):
                 cor_widget.setText(ai_cor_str)
         self.log_output.append(
           f'<span style="color:green;">AI COR: {ai_cor_str} — saved for '
-            f'{os.path.basename(proj_file)}</span>'
+            f'{os.path.basename(proj_file)}'
+            + (f' (score {score:.2f})' if score is not None else '') + '</span>'
         )
 
         self.log_output.append('Starting full reconstruction with AI COR…')
@@ -8622,6 +8624,9 @@ class TomoGUI(QWidget):
                         continue
 
                     txt = f"{ai_cor:.2f}"
+                    if score is not None:
+                        self.log_output.append(
+                            f'<span style="color:#888;"> {basename}: AI score {score:.2f}</span>')
 
                     # Find the row by scanning column 1 directly. This is the
                     # authoritative lookup — ignores fi['row'] entirely.

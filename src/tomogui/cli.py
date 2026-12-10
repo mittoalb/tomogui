@@ -73,7 +73,7 @@ def _make_session(args, model_required: bool = False) -> H.Session:
         ai_search_method=getattr(args, "ai_search_method", "fine"),
         gpu=getattr(args, "gpu", None),
         extra_args=_parse_extras(getattr(args, "extra", None)),
-        min_score=getattr(args, "min_score", 0.3),
+        min_score=getattr(args, "min_score", 0.0),
     )
 
 
@@ -532,9 +532,9 @@ def _add_ai_args(p):
                         "--bin-infer-model-path. Required with "
                         "--ai-search-method full; a different architecture "
                         "from --model")
-    p.add_argument("--min-score", type=float, default=0.3,
-                   help="AI results with a lower final score are reported as "
-                        "uncertain and not saved (default 0.3; 0 disables)")
+    p.add_argument("--min-score", type=float, default=0.0,
+                   help="Optional: AI results with a lower final score are "
+                        "reported as uncertain and not saved (default 0 = off)")
     p.add_argument("--ai-search-method", choices=["fine", "full"],
                    default="fine",
                    help="tomocupy --ai-search-method (default: fine)")

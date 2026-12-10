@@ -64,14 +64,15 @@ different architectures and are **not interchangeable**.
 Quality gate
 ------------
 
-TomoGUI passes ``--save-test-results`` and reads the final score ("Stage 2")
-from ``test_results.json`` in the try folder. Correct searches score about
-0.5 or more; failed ones (wrong coarse bin, centres off the detector) about
-0.1. A result below **min score** (AI COR tab, default 0.3) is reported as
-*AI uncertain (score)*: its COR is not written to the table or
-``rot_cen.json``, and AI Reco / Batch AI do not reconstruct that file. Set
-min score to 0 to disable the gate. ``tomogui-cli`` has the same gate
-(``--min-score``).
+TomoGUI passes ``--save-test-results``, reads the final score ("Stage 2")
+from ``test_results.json`` in the try folder and prints it in the log. An
+optional **min score** (AI COR tab, default 0 = off) rejects results below it
+as *AI uncertain (score)*: the COR is not written to the table or
+``rot_cen.json`` and the file is not reconstructed. It is off by default
+because the score does not reliably separate good from bad results: on test
+scans correct CORs scored as low as 0.09, failed searches 0.06–0.14.
+Wrong results are better caught with **Fix COR Outliers** (series
+comparison). ``tomogui-cli`` has the same option (``--min-score``).
 
 AI COR tab
 ----------

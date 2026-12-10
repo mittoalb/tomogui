@@ -73,7 +73,7 @@ class Session:
     ai_search_method: str = "fine"
     gpu: int | None = None
     extra_args: list[str] = field(default_factory=list)
-    min_score: float = 0.3      # AI results scoring lower are not saved
+    min_score: float = 0.0      # optional gate: AI results scoring lower are not saved
 
     def __post_init__(self):
         self.data_folder = str(self.data_folder)
