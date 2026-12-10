@@ -1,5 +1,7 @@
 import os
-os.environ['QT_QPA_PLATFORM'] = 'xcb'
+# Default to X11, but keep a platform chosen by the user, e.g.
+# QT_QPA_PLATFORM=webgl:port=8080 to use TomoGUI from a web browser.
+os.environ.setdefault('QT_QPA_PLATFORM', 'xcb')
 # Force Mesa software renderer for SSH X11 forwarding (no GPU/GLX required)
 os.environ.setdefault('LIBGL_ALWAYS_SOFTWARE', '1')
 os.environ.setdefault('GALLIUM_DRIVER', 'llvmpipe')
