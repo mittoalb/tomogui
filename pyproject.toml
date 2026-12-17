@@ -31,6 +31,7 @@ dependencies = [
 
 [project.optional-dependencies]
 chatbot = ["anthropic>=0.40"]
+tomograd = ["PyYAML>=6"]   # plus tomograd itself, installed in the same env (see docs)
 # External reconstruction / logging backends — not on PyPI as deps because
 # they need the full CUDA stack (tomocupy) or source install (tomolog). See
 # docs/user_guide/installation.rst for the recommended conda recipe.
@@ -38,6 +39,7 @@ chatbot = ["anthropic>=0.40"]
 [project.scripts]
 tomogui = "tomogui.__main__:main"
 tomogui-cli = "tomogui.cli:main"
+tomogui-tomograd = "tomogui.tomograd_run:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

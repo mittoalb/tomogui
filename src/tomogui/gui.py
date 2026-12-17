@@ -1,4 +1,5 @@
 import os, sys, glob, json, shutil, time, html
+import importlib.util
 
 # HDF5 file locking on NFS is broken (returns EAGAIN even when nothing holds
 # the file). Disable it globally in this process AND its subprocesses BEFORE
@@ -19,7 +20,7 @@ from PyQt5.QtWidgets import (
     QScrollArea, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,QFrame,
     QDialog, QSplitter
 )
-from PyQt5.QtCore import Qt, QEvent, QProcess, QEventLoop, QSize, QProcessEnvironment, QThread, pyqtSignal
+from PyQt5.QtCore import Qt, QEvent, QProcess, QEventLoop, QSize, QProcessEnvironment, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor
 from pathlib import Path
 
@@ -75,7 +76,8 @@ from .headless import (detect_blocked_views, format_blocked_views,
                        sample_recon_volume, crop_box_from_sample, crop_is_noop,
                        apply_crop, nsino_from_projections,
                        rows_from_projection, register_projections,
-                       aligned_path_of, ALIGN_SUFFIX)
+                       aligned_path_of, ALIGN_SUFFIX,
+                       recon_exe, is_recon_exe, resolve_backend, RECON_BACKENDS)
 from .claude_panel import ClaudePanel
 
 
@@ -377,6 +379,7 @@ class TomoGUI(QWidget):
         self._current_img_path = None
         self.cor_data = {}
         self.batch_running = False
+        self._tg_running = {}            # tomograd mode: (kind, file) -> QProcess of a background Try / Full
         self.batch_file_list = []
         self.highlight_scan = None
         self.highlight_row = None
@@ -478,6 +481,57 @@ class TomoGUI(QWidget):
         #==========main tab may===================
         main_tab = QVBoxLayout(first_tab)
         main_tab.setSpacing(6)
+        # Reconstruction backend: tomocupy (TomoCuPy tabs), tomograd (the
+        # tomograd-native tabs, generated from tomograd's schema; offered only
+        # when tomograd is importable in this env), or tomograd-tomocupy
+        # (tomograd's TomoCuPy-compatible CLI with the TomoCuPy tabs). The
+        # Main-tab workflow (Try/Full/View, batch, Recon Folder) is the same.
+        backend_ops = QHBoxLayout()
+        backend_ops.setSpacing(4)
+        backend_label = QLabel("Reconstruction backend:")
+        backend_label.setStyleSheet("QLabel { font-size: 10.5pt; }")
+        backend_ops.addWidget(backend_label)
+        self.recon_backend_box = QComboBox()
+        self.recon_backend_box.setStyleSheet("QComboBox { font-size: 10.5pt; }")
+        self._tomograd_native_ok = importlib.util.find_spec("tomograd") is not None
+        self.recon_backend_box.addItems(
+            [b for b in RECON_BACKENDS if b != "tomograd" or self._tomograd_native_ok])
+        try:
+            self.recon_backend_box.setCurrentText(resolve_backend())
+        except ValueError:
+            pass
+        self.recon_backend_box.setToolTip(
+            "tomocupy: TomoCuPy with the TomoCuPy parameter tabs.\n"
+            "tomograd: tomograd with its own tabs (Input ... Run), generated from tomograd's\n"
+            "    schema; needs TomoGUI installed in the tomograd conda env.\n"
+            "tomograd-tomocupy: tomograd's TomoCuPy-compatible CLI with the TomoCuPy tabs.\n"
+            "Default from $TOMOGUI_RECON_BACKEND.")
+        backend_ops.addWidget(self.recon_backend_box)
+        self.tomocupy_exe_input = QLineEdit()
+        self.tomocupy_exe_input.setStyleSheet("QLineEdit { font-size: 10.5pt; }")
+        self.tomocupy_exe_input.setPlaceholderText("tomocupy path (auto)")
+        self.tomocupy_exe_input.setToolTip(
+            "Path of tomocupy (e.g. in its own conda env).\n"
+            "Empty: $TOMOCUPY_EXE, then PATH, then ~/miniconda3/envs/tomocupy/bin/tomocupy.")
+        backend_ops.addWidget(self.tomocupy_exe_input, 1)
+        self.tomograd_exe_input = QLineEdit()
+        self.tomograd_exe_input.setStyleSheet("QLineEdit { font-size: 10.5pt; }")
+        self.tomograd_exe_input.setPlaceholderText("tomograd-tomocupy path (auto)")
+        self.tomograd_exe_input.setToolTip(
+            "Path of tomograd-tomocupy (tomograd may run in its own conda env).\n"
+            "Empty: $TOMOGRAD_TOMOCUPY_EXE, then PATH, then ~/miniconda3/envs/tomograd/bin.")
+        backend_ops.addWidget(self.tomograd_exe_input, 1)
+        self.tomograd_mode_label = QLabel("tomograd (this env)")
+        self.tomograd_mode_label.setStyleSheet("QLabel { font-size: 10.5pt; color: gray; }")
+        backend_ops.addWidget(self.tomograd_mode_label, 1)
+
+        def _exe_fields(b):
+            self.tomocupy_exe_input.setVisible(b == "tomocupy")
+            self.tomograd_exe_input.setVisible(b == "tomograd-tomocupy")
+            self.tomograd_mode_label.setVisible(b == "tomograd")
+        self.recon_backend_box.currentTextChanged.connect(_exe_fields)
+        _exe_fields(self.recon_backend_box.currentText())
+        main_tab.addLayout(backend_ops)
         #Row 1 - Try part single file operation.
         # Tightened spacing + narrower combos + no Expanding Try button so
         # the row doesn't push View/Clear off the right edge on a narrow
@@ -521,6 +575,7 @@ class TomoGUI(QWidget):
         self.cuda_box_try.setStyleSheet("QSpinBox { font-size: 10.5pt; }")
         single_ops.addWidget(self.cuda_box_try)
         try_btn = QPushButton(" Try ")
+        self.try_btn = try_btn
         try_btn.setStyleSheet("QPushButton { font-size: 11pt; font-weight:bold; }")
         try_btn.clicked.connect(self.try_reconstruction)
         single_ops.addWidget(try_btn)
@@ -551,6 +606,26 @@ class TomoGUI(QWidget):
             "if no sample is found the default (0.5) is kept."
         )
         single_ops.addWidget(self.auto_nsino_box)
+        self.auto_cor_box = QCheckBox("Auto COR")
+        self.auto_cor_box.setStyleSheet("QCheckBox { font-size: 10.5pt; }")
+        self.auto_cor_box.setChecked(False)
+        self.auto_cor_box.setToolTip(
+            "Compute the rotation centre automatically when a file is clicked "
+            "(tomograd find_center, method of the Geometry tab, cpr by default), "
+            "at the slice Auto nsino points to (middle row otherwise). Runs in the "
+            "background (a few seconds) and fills the Try COR and the file's COR "
+            "column. Needs tomograd in this environment.")
+        self.auto_cor_box.toggled.connect(
+            lambda on: on and self.highlight_scan and self._auto_cor(self.highlight_scan))
+        single_ops.addWidget(self.auto_cor_box)
+        auto_cor_sel_btn = QPushButton(" Auto COR selected ")
+        auto_cor_sel_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
+        auto_cor_sel_btn.setToolTip(
+            "Compute the rotation centre (as Auto COR) for every ticked file whose "
+            "COR column is empty, one after the other in the background. Files "
+            "that already have a COR are kept; clear the cell to recompute.")
+        auto_cor_sel_btn.clicked.connect(self._auto_cor_selected)
+        single_ops.addWidget(auto_cor_sel_btn)
         single_ops.addStretch(1)
         clear_log_btn = QPushButton(" Clear Log ")
         clear_log_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
@@ -992,7 +1067,12 @@ class TomoGUI(QWidget):
         # Messages carry fixed colours; swap them for ones readable on the
         # current theme's background as each line is added.
         _raw_append = self.log_output.append
-        self.log_output.append = lambda text, _a=_raw_append: _a(self._log_colors(text))
+        def _append(text, _a=_raw_append):
+            try:
+                _a(self._log_colors(text))
+            except RuntimeError:      # widget already deleted (window closed while a job was still running)
+                pass
+        self.log_output.append = _append
         self.log_output.append("Start tomoGUI")
         self.claude = ClaudePanel(
             self._claude_context,
@@ -1051,6 +1131,7 @@ class TomoGUI(QWidget):
         self._build_Performance_tab()
         self._build_ai_tab()
         self._build_advanced_config_tab()
+        self._build_tomograd_tabs()
         # Progress bar
         # self.progress = QProgressBar()
         # self.progress.setRange(0, 0)
@@ -1609,6 +1690,21 @@ class TomoGUI(QWidget):
             out.append(a)
         return out
 
+    def _recon_exe(self):
+        """Executable for reconstruction commands, per the Reconstruction backend box."""
+        box = getattr(self, "recon_backend_box", None)
+        exe = getattr(self, "tomograd_exe_input", None)
+        cexe = getattr(self, "tomocupy_exe_input", None)
+        return recon_exe(box.currentText() if box is not None else None,
+                         (exe.text().strip() or None) if exe is not None else None,
+                         (cexe.text().strip() or None) if cexe is not None else None)
+
+    def _tg_mode(self):
+        """True when the tomograd-native tabs drive the reconstruction."""
+        box = getattr(self, "recon_backend_box", None)
+        return (box is not None and box.currentText() == "tomograd"
+                and getattr(self, "tg_panel", None) is not None)
+
     @staticmethod
     def _cmd_exe(cmd):
         """Executable name of ``cmd``, skipping any "env VAR=…" prefix."""
@@ -1638,7 +1734,7 @@ class TomoGUI(QWidget):
         No-op for non-tomocupy commands (tomolog, tomolog-help) so the
         tomolog CLI isn't passed a flag it doesn't understand.
         """
-        if not cmd or not isinstance(cmd, list) or self._cmd_exe(cmd) != "tomocupy":
+        if not cmd or not isinstance(cmd, list) or not is_recon_exe(self._cmd_exe(cmd)):
             return cmd
         folder = self._recon_folder() if hasattr(self, '_recon_folder') else ""
         if not folder:
@@ -1746,7 +1842,7 @@ class TomoGUI(QWidget):
     def _cmd_subcommand(self, cmd):
         """tomocupy subcommand (recon / recon_steps) of ``cmd``, or None."""
         for i, tok in enumerate(cmd[:-1]):
-            if os.path.basename(str(tok)) == "tomocupy":
+            if is_recon_exe(tok):
                 return str(cmd[i + 1])
         return None
 
@@ -1838,6 +1934,8 @@ class TomoGUI(QWidget):
             return None
 
     def _gather_params_args(self):
+        if self._tg_mode():
+            return self.tg_panel.runner_args()
         args = []
         for flag, (kind, w, include_cb, _default) in self.param_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -2012,6 +2110,8 @@ class TomoGUI(QWidget):
         self.tabs.addTab(bhard_tab, "Hardening")
 
     def _gather_bhard_args(self):
+        if self._tg_mode():
+            return []   # tomograd mode: parameters come from the tomograd tabs
         args = []
         for flag, (kind, w, include_cb, _default) in self.bhard_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -2166,6 +2266,8 @@ class TomoGUI(QWidget):
         self.tabs.addTab(phase_tab, "Phase")
 
     def _gather_phase_args(self):
+        if self._tg_mode():
+            return []   # tomograd mode: parameters come from the tomograd tabs
         args = []
         for flag, (kind, w, include_cb, _default) in self.phase_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -2313,6 +2415,8 @@ class TomoGUI(QWidget):
         self.tabs.addTab(rings_tab, "Rings")
 
     def _gather_rings_args(self):
+        if self._tg_mode():
+            return []   # tomograd mode: parameters come from the tomograd tabs
         args = []
         for flag, (kind, w, include_cb, _default) in self.rings_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -2461,6 +2565,8 @@ class TomoGUI(QWidget):
         self.tabs.addTab(Geometry_tab, "Geometry")
 
     def _gather_Geometry_args(self):
+        if self._tg_mode():
+            return []   # tomograd mode: parameters come from the tomograd tabs
         args = []
         for flag, (kind, w, include_cb, _default) in self.Geometry_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -2608,6 +2714,8 @@ class TomoGUI(QWidget):
         self.tabs.addTab(Data_tab, "Data")
 
     def _gather_Data_args(self):
+        if self._tg_mode():
+            return []   # tomograd mode: parameters come from the tomograd tabs
         args = []
         for flag, (kind, w, include_cb, _default) in self.data_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -2759,6 +2867,8 @@ class TomoGUI(QWidget):
         self.tabs.addTab(Performance_tab, "Performance")
 
     def _gather_Performance_args(self):
+        if self._tg_mode():
+            return []   # tomograd mode: parameters come from the tomograd tabs
         args = []
         for flag, (kind, w, include_cb, _default) in self.perf_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -3423,7 +3533,7 @@ class TomoGUI(QWidget):
             self.process = []
         self.process.append((p, name))
 
-        p.start("tomocupy", [str(recon_way), "-h"])
+        p.start(self._recon_exe(), [str(recon_way), "-h"])
 
     def update_cmap(self): #link to cmap dropdown
         self.current_cmap = self.cmap_box.currentText()
@@ -3526,6 +3636,82 @@ class TomoGUI(QWidget):
         if dialog.exec():
             self.recon_path.setText(dialog.selectedFiles()[0])
             self.refresh_main_table()
+
+    # ===== tomograd-native mode =====
+    _TOMOCUPY_TABS = ("Reconstruction", "Hardening", "Phase", "Rings", "Geometry",
+                      "Data", "Performance", "Advanced Config", "AI COR")
+
+    def _build_tomograd_tabs(self):
+        """Add the tomograd tabs (hidden unless backend = tomograd). They are
+        generated from tomograd's schema, so this is skipped (and the
+        tomograd entry removed from the backend box) when tomograd cannot be
+        imported in this env."""
+        self.tg_panel = None
+        self._tg_tab_pages = []
+        self._tomocupy_tab_pages = [self.tabs.widget(i) for i in range(self.tabs.count())
+                                    if self.tabs.tabText(i) in self._TOMOCUPY_TABS]
+        if self._tomograd_native_ok:
+            try:
+                from . import tomograd_backend as TB
+                if not TB.available():
+                    raise ImportError(TB.import_error())
+                from .tomograd_tabs import TomogradPanel, TAB_ORDER
+                self.tg_panel = TomogradPanel(_TomogradHost(self))
+                insert_at = 1                      # right after Main, pipeline order
+                for name in TAB_ORDER:
+                    page = self.tg_panel.tabs[name]
+                    self.tabs.insertTab(insert_at, page, name)
+                    insert_at += 1
+                    self._tg_tab_pages.append(page)
+            except Exception as e:
+                self.tg_panel = None
+                self.log_output.append(
+                    f'<span style="color:orange;">tomograd mode unavailable: {e}</span>')
+                i = self.recon_backend_box.findText("tomograd")
+                if i >= 0:
+                    self.recon_backend_box.removeItem(i)
+        self._tg_saved_use_conf = None
+        self.recon_backend_box.currentTextChanged.connect(self._apply_backend_mode)
+        self._apply_backend_mode()
+
+    def _apply_backend_mode(self, *_):
+        """Show the tomograd tabs in tomograd mode, the TomoCuPy tabs otherwise."""
+        tg = self._tg_mode()
+        for page in self._tomocupy_tab_pages:
+            self.tabs.setTabVisible(self.tabs.indexOf(page), not tg)
+        for page in self._tg_tab_pages:
+            self.tabs.setTabVisible(self.tabs.indexOf(page), tg)
+        # the TomoCuPy config-file path (Advanced Config) does not apply to tomograd
+        if tg:
+            if self._tg_saved_use_conf is None:
+                self._tg_saved_use_conf = self.use_conf_box.isChecked()
+            self.use_conf_box.setChecked(False)
+            self.use_conf_box.setEnabled(False)
+        else:
+            self.use_conf_box.setEnabled(True)
+            if self._tg_saved_use_conf is not None:
+                self.use_conf_box.setChecked(self._tg_saved_use_conf)
+                self._tg_saved_use_conf = None
+
+    def _tg_show_images(self, paths, title="tomograd"):
+        """Show 2-D TIFFs in the viewer with the slider (as View Try does)."""
+        if not paths:
+            return
+        self._close_full_h5()
+        self.full_files = []
+        self.preview_files = list(paths)
+        self._clear_roi()
+        self._reset_view_state()
+        try:
+            self.slice_slider.valueChanged.disconnect()
+        except TypeError:
+            pass
+        self.slice_slider.setMaximum(len(self.preview_files) - 1)
+        self.slice_slider.setValue(len(self.preview_files) // 2)
+        self.slice_slider.valueChanged.connect(self.update_try_slice)
+        self.update_try_slice()
+        self.reset_img_contrast()
+        self.log_output.append(f"{title}: {len(paths)} image(s) in the viewer")
 
     def _recon_folder(self, data_folder=None):
         """Return the active recon folder path.
@@ -3892,7 +4078,12 @@ class TomoGUI(QWidget):
             "use_conf":        self.use_conf_box.isChecked(),
             "config_try":      self.config_editor_try.toPlainText(),
             "config_full":     self.config_editor_full.toPlainText(),
+            "recon_backend":   self.recon_backend_box.currentText(),
+            "tomograd_exe":    self.tomograd_exe_input.text(),
+            "tomocupy_exe":    self.tomocupy_exe_input.text(),
         }
+        if getattr(self, "tg_panel", None) is not None:
+            params["tomograd"] = self.tg_panel.get_state()
         for tab_key, widget_dict in [
             ("params",      self.param_widgets),
             ("bhard",       self.bhard_widgets),
@@ -3922,6 +4113,23 @@ class TomoGUI(QWidget):
             self.use_conf_box.setChecked(bool(params.get("use_conf", False)))
             self.config_editor_try.setPlainText(params.get("config_try", ""))
             self.config_editor_full.setPlainText(params.get("config_full", ""))
+            if params.get("recon_backend") in RECON_BACKENDS:
+                self.recon_backend_box.setCurrentText(params["recon_backend"])
+            if "tomograd_exe" in params:
+                self.tomograd_exe_input.setText(params.get("tomograd_exe") or "")
+            if "tomocupy_exe" in params:
+                self.tomocupy_exe_input.setText(params.get("tomocupy_exe") or "")
+            if "tomograd" in params and getattr(self, "tg_panel", None) is not None:
+                if self._tg_mode() and self.tg_panel.edited_since_load():
+                    # values typed since the last file switch apply to the file selected now: restoring the
+                    # file's saved values silently dropped them (e.g. a vectors file typed while another scan
+                    # was selected -> "geometry.type vector needs geometry.vectors_file")
+                    self.log_output.append(
+                        '<span style="color:darkorange;">tomograd: kept the settings you edited (the ones saved '
+                        f'with {os.path.basename(self.highlight_scan or "")} were not loaded)</span>')
+                    self.tg_panel.mark_loaded()
+                else:
+                    self.tg_panel.set_state(params.get("tomograd") or {})
             for tab_key, widget_dict in [
                 ("params",      self.param_widgets),
                 ("bhard",       self.bhard_widgets),
@@ -4302,6 +4510,118 @@ class TomoGUI(QWidget):
         # Load saved params for newly selected dataset only when NOT batch-processing
         if not self._batch_active:
             self._load_scan_params(self.highlight_scan)
+        if self._tg_mode() and not self._batch_active:
+            self.tg_panel.file_selected(self.highlight_scan)   # metadata in a worker thread (lamino angle)
+        box = getattr(self, "auto_cor_box", None)
+        if box is not None and box.isChecked() and not self._batch_active:
+            self._auto_cor(self.highlight_scan)
+
+    def _row_cor_text(self, path):
+        row = self._find_row_by_filepath(path)
+        if row is None:
+            return ""
+        w = self.batch_file_main_table.cellWidget(row, 2)
+        try:
+            return w.text().strip() if w is not None else ""
+        except Exception:
+            return ""
+
+    def _auto_cor_selected(self):
+        """Auto COR for every ticked file with an empty COR cell, sequentially."""
+        files = [fi['path'] for fi in self.batch_file_main_list
+                 if fi.get('checkbox') is not None and fi['checkbox'].isChecked()]
+        todo = [f for f in files if not self._row_cor_text(f)]
+        kept = len(files) - len(todo)
+        if not files:
+            self.log_output.append('<span style="color:orange;">Auto COR selected: no file ticked</span>')
+            return
+        self.log_output.append(f'Auto COR selected: {len(todo)} file(s) to compute'
+                               + (f', {kept} already have a COR (kept)' if kept else ''))
+        self._auto_cor_queue = list(todo)
+        self._auto_cor_next()
+
+    def _auto_cor_next(self):
+        q = getattr(self, "_auto_cor_queue", None)
+        while q:
+            path = q.pop(0)
+            if self._auto_cor(path, chained=True):
+                return
+        if q is not None and getattr(self, "_auto_cor_queue_active", False):
+            self.log_output.append('<span style="color:green;">Auto COR selected: done</span>')
+        self._auto_cor_queue_active = False
+
+    def _auto_cor(self, path, chained=False):
+        """Auto COR: tomograd find_center in a helper process at the Auto
+        nsino row; the result goes into the Try COR and the file's COR cell.
+        A file whose COR cell already holds a value is skipped (clear the cell
+        to recompute). Returns True when a computation was started."""
+        if not chained and self._row_cor_text(path):
+            return False
+        panel = getattr(self, "tg_panel", None)
+        if panel is None:
+            self.log_output.append('<span style="color:orange;">Auto COR needs tomograd in this '
+                                   'environment (tomograd mode)</span>')
+            return False
+        if not path or not os.path.exists(path):
+            return False
+        method = panel.fc_method.currentData() if hasattr(panel, "fc_method") else "cpr"
+        use_nsino = bool(getattr(self, "auto_nsino_box", None) and self.auto_nsino_box.isChecked())
+        # find_center (and the Auto nsino row) run in a helper process: the GUI never reads the scan, never
+        # touches the GPU, and a click on another file cancels the computation for the file left behind
+        req = panel.tool_request("find_center", path, kwargs={"method": method}, auto_nsino=use_nsino)
+        if req is None:
+            return False
+        if not chained:
+            for name in [n for n in panel._jobs if n.startswith("auto_cor:") and not n.endswith(":chained")]:
+                panel.cancel_tool(name)
+        name = f"auto_cor:{path}" + (":chained" if chained else "")
+        if name in panel._jobs:
+            return False
+        self._auto_cor_pending = path
+        self.log_output.append(f'Auto COR: {os.path.basename(path)} ({method}) ...')
+        if chained:
+            self._auto_cor_queue_active = True
+            panel._on_cancel[name] = self._auto_cor_next
+        return panel.run_tool(name, req, lambda r, p=path, ch=chained: self._auto_cor_done(p, r, ch))
+
+    def _auto_cor_done(self, path, r, chained=False):
+        try:
+            self._auto_cor_apply(path, r)
+        finally:
+            if chained:
+                self._auto_cor_next()
+
+    def _auto_cor_apply(self, path, r):
+        base = os.path.basename(path)
+        if not r.get("ok"):
+            e = r.get("error", {})
+            if str(e.get("message", "")).startswith("no angles"):
+                self.log_output.append(f'<span style="color:darkorange;">Auto COR {base}: no rotation angles '
+                                       f'in the file (not a tomography scan)</span>')
+            else:
+                self.log_output.append(f'<span style="color:red;">Auto COR {base}: {e.get("message")} '
+                                       f'({e.get("hint", "")})</span>')
+            return
+        c = round(float(r["center"]), 2)
+        conf = r.get("confidence", "?")
+        where = (f'row {r["_row"]} (Auto nsino {r["_nsino"]})' if r.get("_row") is not None
+                 else "middle rows")
+        color = {"high": "green", "medium": "darkorange"}.get(conf, "red")
+        self.log_output.append(f'<span style="color:{color};">Auto COR {base}: {c:.2f} px at {where}, '
+                               f'confidence {conf}</span>')
+        # the file's COR cell (whichever row it is now), and the Try bar if it is still selected
+        row = self._find_row_by_filepath(path)
+        if row is not None:
+            w = self.batch_file_main_table.cellWidget(row, 2)
+            if w is not None and hasattr(w, "setText"):
+                w.setText(f"{c:.2f}")
+        if self.highlight_scan == path:
+            self.cor_input.setText(f"{c:.2f}")
+            try:
+                self.cor_method_box.setCurrentText("manual")
+                self.cor_full_method.setCurrentText("manual")
+            except Exception:
+                pass
 
     def load_config(self):
         dialog = QFileDialog(self)
@@ -4323,6 +4643,18 @@ class TomoGUI(QWidget):
     
     def save_params_to_file(self):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        if self._tg_mode():
+            # tomograd mode: the tomograd config YAML, next to TomoGUI's params files
+            fn = os.path.join(self.data_path.text().strip() or os.getcwd(),
+                              f"tomograd_reconparams_{timestamp}.yaml")
+            if self.highlight_scan:
+                self.tg_panel.save_yaml(fn)
+            else:
+                path = self.tg_panel.write_runner_config()
+                if path:
+                    shutil.copyfile(path, fn)
+                    self.log_output.append(f'Saved tomograd params (non-default values) to {fn}')
+            return
         fn = f"{self.data_path.text().strip()}/tomocupy_reconparams_{timestamp}.json"
         params = {} #gather all enabled params
         for widgets in [self.param_widgets, self.phase_widgets, self.Geometry_widgets,
@@ -4357,8 +4689,10 @@ class TomoGUI(QWidget):
             start_dir = os.path.expanduser("/")
         dialog = QFileDialog(self, "Select params folder")
         dialog.setFileMode(QFileDialog.ExistingFile)
-        dialog.setNameFilters(["JSON files (*.json)", "All files (*)"])
-        dialog.selectNameFilter("JSON files (*.json)")
+        dialog.setNameFilters(["JSON files (*.json)"]
+                              + (["tomograd YAML (*.yaml *.yml)"] if getattr(self, "tg_panel", None) else [])
+                              + ["All files (*)"])
+        dialog.selectNameFilter("tomograd YAML (*.yaml *.yml)" if self._tg_mode() else "JSON files (*.json)")
         dialog.setDirectory(start_dir)
         load_fn = None
         if dialog.exec():
@@ -4366,6 +4700,14 @@ class TomoGUI(QWidget):
         if not load_fn or not os.path.isfile(load_fn):
           self.log_output.append(f'<span style="color:red;">Invalid file: {load_fn}</span>')
           return
+        if load_fn.lower().endswith((".yaml", ".yml")):
+            if getattr(self, "tg_panel", None) is None:
+                self.log_output.append('<span style="color:red;">tomograd YAML needs the tomograd mode '
+                                       '(TomoGUI installed in the tomograd env)</span>')
+                return
+            self.recon_backend_box.setCurrentText("tomograd")
+            self.tg_panel.load_yaml(load_fn)
+            return
         with open(load_fn, "r") as f:
             try:
                 params = json.load(f)
@@ -4476,20 +4818,26 @@ class TomoGUI(QWidget):
         self.log_output.append("Enable laminography params, set recon way to recon_steps for try and full recon")
 
     def abort_process(self):
+        """Stop every running reconstruction without blocking the GUI: SIGTERM to the process group
+        (tomograd mode: the job and all its children), SIGKILL after a grace period."""
+        from .tomograd_jobs import stop_process
+        panel = getattr(self, "tg_panel", None)
+        tool_jobs = list(panel._jobs) if panel is not None else []
+        for name in tool_jobs:
+            panel.cancel_tool(name)
         if not self.process:
-          self.log_output.append('<span style="color:red;">No running process.</span>')
-          return
+            if not tool_jobs:
+                self.log_output.append('<span style="color:red;">No running process.</span>')
+            return
 
         for p, name in list(self.process):
-            if p.state() != QProcess.NotRunning:
-                p.terminate()
-
-        for p, name in list(self.process):
-            if p.state() != QProcess.NotRunning:
-                if not p.waitForFinished(2000):
-                    p.kill()
-                    p.waitForFinished(2000)
-                    self.log_output.append(f'<span style="color:red;">\u26d4 [{name}] aborted.</span>')
+            try:
+                if p.state() != QProcess.NotRunning:
+                    p.setProperty("tg_cancelled", True)
+                    stop_process(p)
+                    self.log_output.append(f'<span style="color:orange;">\u26d4 [{name}] stopping ...</span>')
+            except RuntimeError:
+                pass
 
         self.process.clear()
         self.batch_running = False
@@ -4517,7 +4865,7 @@ class TomoGUI(QWidget):
         # in the Batch controls, set up like a batch job (conda env, GPU,
         # HDF5 setting, ssh -tt so Stop ends the remote process).
         machine = self._selected_machine()
-        if machine != "Local" and self._cmd_exe(cmd) == "tomocupy":
+        if machine != "Local" and is_recon_exe(self._cmd_exe(cmd)):
             self.log_output.append(
                 f'<span style="color:#1a8cff;">→ running on {machine}'
                 + (f', GPU {cuda_devices}' if cuda_devices is not None else '') + '</span>')
@@ -4575,7 +4923,13 @@ class TomoGUI(QWidget):
                 self.process[:] = [(pp, nn) for (pp, nn) in self.process if pp is not p]
             except Exception:
                 pass
-            if code != 0:
+            try:
+                cancelled = bool(p.property("tg_cancelled"))
+            except RuntimeError:                 # QProcess already deleted (window closing)
+                cancelled = False
+            if cancelled:
+                self.log_output.append(f'<span style="color:orange;">\u26d4 [{name}] stopped by the user</span>')
+            elif code != 0:
                 self.log_output.append(f'<span style="color:red;">[{name}] failed (exit code {code}), see the messages above</span>')
             result["code"] = code
             if loop is not None:
@@ -4603,6 +4957,10 @@ class TomoGUI(QWidget):
             self.process = []
         self.process.append((p, name))
 
+        if machine == "Local" and self._tg_mode() and is_recon_exe(self._cmd_exe(cmd)):
+            # own process group: Abort / closing the window stops the job and every process it started
+            from .tomograd_jobs import session_cmd
+            cmd = session_cmd(cmd)
         p.start(str(cmd[0]), [str(a) for a in cmd[1:]])
 
         if wait:
@@ -4679,7 +5037,7 @@ class TomoGUI(QWidget):
 
     def _try_cmd_from_gui(self, proj_file, cor):
         """Try command built from the GUI tabs; ``cor=None`` means auto."""
-        cmd = ["tomocupy", self.recon_way_box.currentText(),
+        cmd = [self._recon_exe(), self.recon_way_box.currentText(),
                "--reconstruction-type", "try", "--file-name", proj_file]
         if cor is None:
             cmd += ["--rotation-axis-auto", "auto"]
@@ -4730,7 +5088,7 @@ class TomoGUI(QWidget):
             with open(temp_try, "w") as f:
                 f.write(config_text)
             # Base command
-            cmd = ["tomocupy", str(recon_way),
+            cmd = [self._recon_exe(), str(recon_way),
                 "--reconstruction-type", "try",
                 "--config", temp_try,
                 "--file-name", proj_file]
@@ -4743,28 +5101,42 @@ class TomoGUI(QWidget):
             self.log_output.append('You are using params from GUI')
             cmd = self._try_cmd_from_gui(proj_file, None if cor_method == "auto" else cor)
 
+        use_conf = self.use_conf_box.isChecked()
+
+        def _complete(code):
+            try:
+                if code == 0:
+                    # Resolve by filename so a click on another row during the
+                    # run doesn't push "Done try" onto the wrong file.
+                    status_row = self._find_row_by_filepath(proj_file)
+                    if status_row is None:
+                        status_row = self.highlight_row
+                    self._update_row(row=status_row, color='orange', status='Done try')
+                    self.log_output.append(f'<span style="color:green;">Done try recon {proj_file}</span>')
+                    return True
+                elif code == -15:
+                    self.log_output.append(f'<span style="color:orange;">Try recon {proj_file} stopped</span>')
+                    return False
+                else:
+                  self.log_output.append(f'<span style="color:red;">Try recon {proj_file} failed</span>')
+                  return False
+            finally:
+                if use_conf:
+                    try:
+                        if os.path.exists(temp_try):
+                            os.remove(temp_try)
+                            self.log_output.append(f"\U0001f9f9 Removed {temp_try}")
+                    except Exception as e:
+                      self.log_output.append(f'<span style="color:red;">Could not remove {temp_try}: {e}</span>')
+
+        if self._tg_mode():
+            # tomograd mode: preflight validation (nothing starts with an invalid config), then in the
+            # background (the button shows "Running..."; Abort stops the process group)
+            if not self.tg_panel.preflight(proj_file, "try"):
+                return False
+            return self._tg_launch("try", proj_file, cmd, gpu, "Try recon", _complete)
         code = self.run_command_live(cmd, proj_file=proj_file, job_label="Try recon", wait=True, cuda_devices=gpu)
-        try:
-            if code == 0:
-                # Resolve by filename so a click on another row during the
-                # run doesn't push "Done try" onto the wrong file.
-                status_row = self._find_row_by_filepath(proj_file)
-                if status_row is None:
-                    status_row = self.highlight_row
-                self._update_row(row=status_row, color='orange', status='Done try')
-                self.log_output.append(f'<span style="color:green;">Done try recon {proj_file}</span>')
-                return True
-            else:
-              self.log_output.append(f'<span style="color:red;">Try recon {proj_file} failed</span>')
-              return False
-        finally:
-            if self.use_conf_box.isChecked():
-                try:
-                    if os.path.exists(temp_try):
-                        os.remove(temp_try)
-                        self.log_output.append(f"\U0001f9f9 Removed {temp_try}")
-                except Exception as e:
-                  self.log_output.append(f'<span style="color:red;">Could not remove {temp_try}: {e}</span>')
+        return _complete(code)
 
     def try_ai_reconstruction(self):
         """Run Try + AI-COR (in a single tomocupy call) then Full recon.
@@ -4844,7 +5216,7 @@ class TomoGUI(QWidget):
             temp_try = os.path.join(self.data_path.text(), "temp_try.conf")
             with open(temp_try, "w") as f:
                 f.write(config_text)
-            cmd = ["tomocupy", str(recon_way),
+            cmd = [self._recon_exe(), str(recon_way),
                   "--reconstruction-type", "try",
                   "--config", temp_try,
                   "--file-name", proj_file,
@@ -4852,7 +5224,7 @@ class TomoGUI(QWidget):
             if seed:
                 cmd += ["--rotation-axis", seed]
         else:
-            cmd = ["tomocupy", str(recon_way),
+            cmd = [self._recon_exe(), str(recon_way),
                   "--reconstruction-type", "try",
                   "--file-name", proj_file,
                   "--rotation-axis-auto", "auto"]
@@ -4969,7 +5341,21 @@ class TomoGUI(QWidget):
         self.log_output.append(f'<span style="color:green;">🔄 Sync Acquisition started — watching {data_folder}</span>')
 
     def closeEvent(self, event):
-        """Ensure background threads stop cleanly before the window closes."""
+        """Ensure background threads stop cleanly before the window closes. Running jobs: ask, then stop
+        them (with their process groups) instead of leaving them orphaned on the GPU."""
+        jobs = self._running_jobs()
+        if jobs:
+            shown = ", ".join(jobs[:6]) + (" ..." if len(jobs) > 6 else "")
+            ans = QMessageBox.question(
+                self, "Jobs running",
+                f"{len(jobs)} job(s) still running: {shown}\n\nStop them and quit?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ans != QMessageBox.Yes:
+                event.ignore()
+                return
+            self._stop_all_jobs_blocking()
+        elif getattr(self, "tg_panel", None) is not None:
+            self.tg_panel.shutdown()             # lets short worker threads (inspect, validate) finish
         try:
             if self._sync_watcher:
                 self._sync_watcher.stop()
@@ -4980,6 +5366,22 @@ class TomoGUI(QWidget):
         except Exception:
             pass
         super().closeEvent(event)
+
+    def _stop_all_jobs_blocking(self):
+        """Window closing: stop reconstructions, the batch queue and tomograd helper processes (waits briefly)."""
+        from .tomograd_jobs import stop_process_blocking
+        self.batch_running = False
+        procs = [p for p, _ in list(getattr(self, "process", None) or [])]
+        procs += [v[0] for v in list((getattr(self, "batch_running_jobs", None) or {}).values())]
+        for p in procs:
+            try:
+                p.setProperty("tg_cancelled", True)
+                stop_process_blocking(p)
+            except RuntimeError:
+                pass
+        panel = getattr(self, "tg_panel", None)
+        if panel is not None:
+            panel.shutdown()
 
     def _stop_sync(self):
         if self._sync_watcher:
@@ -5248,11 +5650,72 @@ class TomoGUI(QWidget):
           self.log_output.append(f'<span style="color:red;">Tomolog upload failed: {os.path.basename(filepath)}</span>')
 
     def _update_full_btn_state(self):
-        """Grey out Full button only while the currently selected file is running locally."""
-        if self._running_full_file and self.highlight_scan == self._running_full_file:
-            self.full_btn.setEnabled(False)
-        else:
-            self.full_btn.setEnabled(True)
+        """Grey out Full (and, in tomograd mode, Try) only while the selected file's job of that kind runs."""
+        running = getattr(self, "_tg_running", {})
+        cur = os.path.normpath(self.highlight_scan) if self.highlight_scan else None
+        full_busy = bool(self._running_full_file and self.highlight_scan == self._running_full_file) \
+            or ("full", cur) in running
+        self.full_btn.setEnabled(not full_busy)
+        self.full_btn.setText(" Running... " if ("full", cur) in running else " Full ")
+        tb = getattr(self, "try_btn", None)
+        if tb is not None:
+            try_busy = ("try", cur) in running
+            tb.setEnabled(not try_busy)
+            tb.setText(" Running... " if try_busy else " Try ")
+
+    def _tg_launch(self, kind, proj_file, cmd, gpu, job_label, on_code):
+        """tomograd mode: run a Try / Full in the background (QProcess in its own process group, log streamed,
+        no nested event loop) and call ``on_code(exit_code)`` when it ends. The same job for the same file is
+        not started twice. Returns True when started."""
+        running = self.__dict__.setdefault("_tg_running", {})
+        key = (kind, os.path.normpath(proj_file))
+        if key in running:
+            self.log_output.append(f'<span style="color:orange;">{job_label} of {os.path.basename(proj_file)} '
+                                   f'is already running (Abort stops it)</span>')
+            return False
+        p = self.run_command_live(cmd, proj_file=proj_file, job_label=job_label, wait=False, cuda_devices=gpu)
+        if p is None:
+            return False
+        running[key] = p
+        self._update_full_btn_state()
+        done = {"v": False}
+
+        def _end(code, *_):
+            if done["v"]:
+                return
+            done["v"] = True
+            running.pop(key, None)
+            try:
+                try:
+                    if p.property("tg_cancelled"):
+                        code = -15
+                except RuntimeError:
+                    pass
+                on_code(code)
+            except Exception as e:                    # shown, not swallowed
+                self.log_output.append(f'<span style="color:red;">{job_label}: {type(e).__name__}: {e}</span>')
+            finally:
+                self._update_full_btn_state()
+
+        p.finished.connect(_end)
+        p.errorOccurred.connect(lambda err: _end(-1) if err == QProcess.FailedToStart else None)
+        return True
+
+    def _running_jobs(self):
+        """Names of the jobs still running (reconstructions, batch, tomograd helper processes)."""
+        names = []
+        for p, name in list(getattr(self, "process", None) or []):
+            try:
+                if p.state() != QProcess.NotRunning:
+                    names.append(name)
+            except RuntimeError:
+                pass
+        if getattr(self, "batch_running", False):
+            names.append("batch queue")
+        panel = getattr(self, "tg_panel", None)
+        if panel is not None:
+            names += [f"tomograd {n}" for n in panel.busy()]
+        return names
 
     def full_reconstruction(self, explicit_file=None, explicit_cor=None):
         """Run a full reconstruction. Called both from the "Full" button and
@@ -5285,6 +5748,7 @@ class TomoGUI(QWidget):
         self._running_full_file = proj_file
         self._update_full_btn_state()
         temp_full = None
+        handed_off = False
         try:
             pn = os.path.splitext(os.path.basename(proj_file))[0]
             recon_way = self.recon_way_box_full.currentText()
@@ -5304,15 +5768,27 @@ class TomoGUI(QWidget):
                 else:
                     # Interactive "Full" click: read from the row that OWNS
                     # this file, not whichever row is highlighted now.
+                    cor_txt = ""
                     try:
                         cor_src_row = (target_row if target_row is not None
                                        else self.highlight_row)
-                        cor_value = float(self.batch_file_main_list[cor_src_row]
-                                          ['cor_input'].text().strip())
-                    except (ValueError, TypeError, IndexError, KeyError):
+                        cor_txt = self.batch_file_main_list[cor_src_row]['cor_input'].text().strip()
+                    except (TypeError, IndexError, KeyError, AttributeError):
+                        pass
+                    if not cor_txt and self.cor_input.text().strip():
+                        # no COR in the file's row (Add COR not used): fall back to
+                        # the Try-bar COR, as the batch path does
+                        cor_txt = self.cor_input.text().strip()
                         self.log_output.append(
-                            '<span style="color:red;">[ERROR] Invalid Full '
-                            f'COR value for {os.path.basename(proj_file)}</span>')
+                            f'<span style="color:orange;">No COR in the row of {os.path.basename(proj_file)}: '
+                            f'using the Try-bar COR = {cor_txt}</span>')
+                    try:
+                        cor_value = float(cor_txt)
+                    except ValueError:
+                        self.log_output.append(
+                            '<span style="color:red;">[ERROR] Invalid Full COR value '
+                            f'{cor_txt!r} for {os.path.basename(proj_file)}: set the COR column of the '
+                            'file (View Try + Add COR) or the Try-bar COR</span>')
                         return
             if cor_value is None:
                 cor_args = ["--rotation-axis-auto", "auto"]
@@ -5328,13 +5804,13 @@ class TomoGUI(QWidget):
                 temp_full = os.path.join(self.data_path.text(), "temp_full.conf")
                 with open(temp_full, "w") as f:
                     f.write(config_text)
-                cmd = ["tomocupy", str(recon_way),
+                cmd = [self._recon_exe(), str(recon_way),
                       "--reconstruction-type", "full",
                       "--config", temp_full,
                       "--file-name", proj_file] + cor_args
             else:
                 self.log_output.append('You are using params from GUI')
-                cmd = ["tomocupy", str(recon_way),
+                cmd = [self._recon_exe(), str(recon_way),
                       "--reconstruction-type", "full",
                       "--file-name", proj_file] + cor_args
                 cmd += self._gather_params_args()
@@ -5345,40 +5821,68 @@ class TomoGUI(QWidget):
                 cmd += self._gather_Data_args()
                 cmd += self._gather_Performance_args()
 
-            code = self.run_command_live(cmd, proj_file=proj_file, job_label="Full recon", wait=True, cuda_devices=gpu)
-            if code == 0:
-                info = self._resolve_full_recon(self.data_path.text(), pn)
-                if info['kind'] and info['range'] is not None:
-                    n1, n2 = info['range']
-                    status = f"Full {n1}-{n2}"
-                elif info['kind']:
-                    status = f"Full ({info['kind']})"
-                else:
-                    status = "Done full"
-                # Re-resolve the row at completion time — a refresh may
-                # have reshuffled rows while the job was running, and we
-                # must still land the status on THIS file, not on the
-                # one currently highlighted.
-                status_row = self._find_row_by_filepath(proj_file)
-                if status_row is None:
-                    status_row = target_row
-                self._update_row(row=status_row, color='green', status=status)
-                self.log_output.append(f'<span style="color:green;">Done full recon {proj_file}</span>')
-                self._queue_auto_crop(proj_file)
-                return True
-            else:
-                self.log_output.append(f'<span style="color:red;">Full recon {proj_file} failed</span>')
-                return False
-        finally:
-            if temp_full is not None:
+            def _cleanup():
+                if temp_full is not None:
+                    try:
+                        if os.path.exists(temp_full):
+                            os.remove(temp_full)
+                            self.log_output.append(f"\U0001f9f9 Removed {temp_full}")
+                    except OSError as e:
+                        self.log_output.append(f'<span style="color:red;">Could not remove {temp_full}: {e}</span>')
+                if self._running_full_file == proj_file:
+                    self._running_full_file = None
+                self._update_full_btn_state()
+
+            def _complete(code):
                 try:
-                    if os.path.exists(temp_full):
+                    if code == 0:
+                        info = self._resolve_full_recon(self.data_path.text(), pn)
+                        if info['kind'] and info['range'] is not None:
+                            n1, n2 = info['range']
+                            status = f"Full {n1}-{n2}"
+                        elif info['kind']:
+                            status = f"Full ({info['kind']})"
+                        else:
+                            status = "Done full"
+                        # Re-resolve the row at completion time — a refresh may
+                        # have reshuffled rows while the job was running, and we
+                        # must still land the status on THIS file, not on the
+                        # one currently highlighted.
+                        status_row = self._find_row_by_filepath(proj_file)
+                        if status_row is None:
+                            status_row = target_row
+                        self._update_row(row=status_row, color='green', status=status)
+                        self.log_output.append(f'<span style="color:green;">Done full recon {proj_file}</span>')
+                        self._queue_auto_crop(proj_file)
+                        return True
+                    elif code == -15:
+                        self.log_output.append(f'<span style="color:orange;">Full recon {proj_file} stopped</span>')
+                        return False
+                    else:
+                        self.log_output.append(f'<span style="color:red;">Full recon {proj_file} failed</span>')
+                        return False
+                finally:
+                    _cleanup()
+
+            if self._tg_mode() and not self.tg_panel.preflight(proj_file, "full"):
+                return False
+            if self._tg_mode() and explicit_file is None:
+                # tomograd mode, Full button: in the background; completion via _complete
+                started = self._tg_launch("full", proj_file, cmd, gpu, "Full recon", _complete)
+                handed_off = started
+                return started
+            code = self.run_command_live(cmd, proj_file=proj_file, job_label="Full recon", wait=True, cuda_devices=gpu)
+            return _complete(code)
+        finally:
+            if not handed_off:
+                if temp_full is not None and os.path.exists(temp_full):
+                    try:
                         os.remove(temp_full)
-                        self.log_output.append(f"\U0001f9f9 Removed {temp_full}")
-                except OSError as e:
-                    self.log_output.append(f'<span style="color:red;">Could not remove {temp_full}: {e}</span>')
-            self._running_full_file = None
-            self._update_full_btn_state()
+                    except OSError:
+                        pass
+                if self._running_full_file == proj_file:
+                    self._running_full_file = None
+                self._update_full_btn_state()
 		    
     #=============Batch OPERATIONS==================
     def _batch_select_all(self):
@@ -5565,16 +6069,32 @@ class TomoGUI(QWidget):
         proj_file = self.highlight_scan
         row = self.highlight_row
         idx = self.slice_slider.value()
-        cor_file = self.preview_files[idx]
-        if not os.path.exists(proj_file) or not os.path.exists(cor_file):
-          self.log_output.append(f'<span style="color:red;">Missing try data folder or projection file</span>')
-          return
-        cor_nm = os.path.basename(cor_file)
-        try:
-            cor_value = cor_nm.split("center")[1].split(".tiff")[0]
-        except IndexError:
-          self.log_output('<span style="color:red;">[ERROR] Value not found in expected format, cannot add COR</span>')
-          return
+        if not proj_file or not os.path.exists(proj_file) or row is None:
+            self.log_output.append('<span style="color:red;">Add COR: select a file in the table first</span>')
+            return
+        cor_value = None
+        cor_file = (self.preview_files[idx] if self.preview_files and 0 <= idx < len(self.preview_files)
+                    else None)
+        if cor_file is not None and "center" in os.path.basename(cor_file):
+            # COR of the Try slice shown in the viewer (recon_slice####_center####.##.tiff)
+            try:
+                cor_value = os.path.basename(cor_file).split("center")[1].split(".tif")[0]
+                float(cor_value)
+            except (IndexError, ValueError):
+                cor_value = None
+        if cor_value is None:
+            # no Try slice in the viewer: take the Try-bar COR
+            bar = self.cor_input.text().strip()
+            try:
+                float(bar)
+            except ValueError:
+                self.log_output.append('<span style="color:red;">Add COR: no Try slice in the viewer and no '
+                                       'COR in the Try bar; run Try + View Try, or type the COR in the Try bar'
+                                       '</span>')
+                return
+            cor_value = bar
+            self.log_output.append(f'<span style="color:orange;">Add COR: no Try slice in the viewer, '
+                                   f'using the Try-bar COR = {cor_value}</span>')
         json_path = os.path.join(data_folder, "rot_cen.json")
         if os.path.exists(json_path):
             with open(json_path, "r") as f:
@@ -5665,6 +6185,12 @@ class TomoGUI(QWidget):
                     f'dir for {base} \u2014 expected {try_dir}. Run a Try '
                     f'reconstruction on this file first.</span>'
                 )
+            elif os.path.exists(os.path.join(try_dir, ".tomograd_try_running")):
+                self.log_output.append(
+                  f'<span style="color:orange;">View Try: the tomograd Try for {base} is still '
+                    f'running (slices are written when the centre sweep finishes); '
+                    f'click View Try again when the log says "try done".</span>'
+                )
             else:
                 self.log_output.append(
                   f'<span style="color:red;">View Try: {try_dir} '
@@ -5744,6 +6270,15 @@ class TomoGUI(QWidget):
                 f"{os.path.basename(self.full_files[0])}, last "
                 f"{os.path.basename(self.full_files[-1])}"
             )
+        elif info['kind'] == 'zarr' and _open_zarr_volume(info['h5_path']) is not None:
+            # OME-Zarr / zarr volume (tomograd's default format, TomoCuPy
+            # --save-format zarr): level 0 read slice by slice like the H5.
+            self.full_h5 = _open_zarr_volume(info['h5_path'])
+            self.full_h5_path = info['h5_path']
+            n = int(self.full_h5['/exchange/data'].shape[0])
+            self.full_files = list(range(n))
+            self.log_output.append(
+              f'Full recon: {os.path.basename(info["h5_path"])} (zarr, {n} slices)')
         elif info['kind'] == 'zarr':
             self._blank_viewer()
             self.log_output.append(
@@ -6401,7 +6936,10 @@ class TomoGUI(QWidget):
                 if flag == "raw":
                     return self._raw_h5['/exchange/data'][path, :, :]
                 if flag == "full_h5":
-                    return self.full_h5['/exchange/data'][int(path), :, :]
+                    img = self.full_h5['/exchange/data'][int(path), :, :]
+                    # float16 volumes (tomograd's default output dtype): compute
+                    # contrast in float32
+                    return img.astype(np.float32) if img.dtype == np.float16 else img
                 with Image.open(path) as im:
                     return np.array(im)
             except (OSError, KeyError, ValueError) as exc:
@@ -8119,12 +8657,15 @@ class TomoGUI(QWidget):
         A --nsino already in the command (Reconstruction tab, CamRot) wins."""
         box = getattr(self, "auto_nsino_box", None)
         if (box is None or not box.isChecked() or not cmd
-                or self._cmd_exe(cmd) != "tomocupy"
+                or not is_recon_exe(self._cmd_exe(cmd))
                 or self._cmd_value(cmd, "--reconstruction-type") != "try"
                 or "--nsino" in cmd):
             return cmd
         if self._uses_config(cmd):
             return cmd
+        if self._cmd_exe(cmd) == "tomogui-tomograd":
+            # tomograd mode: the runner finds the row itself (no projection reading on the GUI thread)
+            return list(cmd) + ["--auto-nsino"]
         fn = self._cmd_value(cmd, "--file-name")
         if not fn:
             return cmd
@@ -8156,12 +8697,15 @@ class TomoGUI(QWidget):
         remote machines need nothing extra installed. Rows set by hand win."""
         box = getattr(self, "auto_rows_box", None)
         if (box is None or not box.isChecked() or not cmd
-                or self._cmd_exe(cmd) != "tomocupy"
+                or not is_recon_exe(self._cmd_exe(cmd))
                 or self._cmd_value(cmd, "--reconstruction-type") != "full"
                 or "--start-row" in cmd or "--end-row" in cmd):
             return cmd
         if self._uses_config(cmd):
             return cmd
+        if self._cmd_exe(cmd) == "tomogui-tomograd":
+            # tomograd mode: the runner finds the rows itself (no projection reading on the GUI thread)
+            return list(cmd) + ["--auto-rows"]
         fn = self._cmd_value(cmd, "--file-name")
         if not fn:
             return cmd
@@ -8203,11 +8747,11 @@ class TomoGUI(QWidget):
         --lamino-angle 0, so these settings silently do nothing unless the
         command uses recon_steps. Rate-limited so a batch doesn't repeat it
         for every file."""
-        if not cmd or self._cmd_exe(cmd) != "tomocupy":
+        if not cmd or not is_recon_exe(self._cmd_exe(cmd)):
             return
         try:
             i = next(k for k, t in enumerate(cmd)
-                     if os.path.basename(str(t)) == "tomocupy")
+                     if is_recon_exe(t))
             sub = str(cmd[i + 1])
         except (StopIteration, IndexError):
             return
@@ -8248,7 +8792,7 @@ class TomoGUI(QWidget):
         Geometry field is ticked with an auto-filled value (the highlighted
         dataset's range), it is swapped for this dataset's own range; a value
         the user typed there is kept for every dataset."""
-        if not cmd or self._cmd_exe(cmd) != "tomocupy":
+        if not cmd or not is_recon_exe(self._cmd_exe(cmd)):
             return cmd
         existing = self._cmd_value(cmd, "--blocked-views")
         if existing is not None:
@@ -8326,7 +8870,7 @@ class TomoGUI(QWidget):
         # Use tomocupy's built-in AI center finder so this is one subprocess
         # per nsino instead of "run try, then run inference on the TIFFs".
         base_cmd = [
-            "tomocupy", self.recon_way_box.currentText(),
+            self._recon_exe(), self.recon_way_box.currentText(),
             "--reconstruction-type", "try",
             "--file-name", proj_file,
             "--rotation-axis-auto", "auto",
@@ -9230,6 +9774,12 @@ class TomoGUI(QWidget):
                 f"Wait for it to finish or Stop it before starting jobs on {machine}.")
             return
 
+        if (self._tg_mode() and selected_files and recon_type in ("try", "full")
+                and not self.tg_panel.preflight(selected_files[0].get("path") or selected_files[0].get("file"),
+                                                recon_type)):
+            # tomograd mode: the tabs' config is checked once (same for every file) before anything is queued
+            self._batch_active = False
+            return
         jobs_to_add = [(f, recon_type, machine) for f in selected_files]
 
         # Mark all jobs as queued
@@ -9428,11 +9978,11 @@ class TomoGUI(QWidget):
                 )
                 self.progress_window.batch_queue_label.setText(f"Queue: {len(self.batch_job_queue)} jobs waiting")
 
-            QApplication.processEvents()
-
             if self.batch_running_jobs:
-                import time
-                time.sleep(0.2)
+                # wait 0.2 s in an event loop (was time.sleep: the GUI froze 5 times per second)
+                self._idle_wait(200)
+            else:
+                QApplication.processEvents()
 
         # Finalize
         if progress_window_opened:
@@ -9447,6 +9997,12 @@ class TomoGUI(QWidget):
         self._batch_active = False   # re-enable per-scan param load/save on clicks
         self.log_output.append('<span style="color:blue;">batch_running set to False, ready for new batch</span>')
 
+
+    def _idle_wait(self, ms):
+        """Wait ``ms`` while the event loop keeps running (repaints, clicks, process output)."""
+        loop = QEventLoop()
+        QTimer.singleShot(int(ms), loop.quit)
+        loop.exec_()
 
     def _show_job_queue(self):
         """Open (or bring to front) the batch job-queue overview window.
@@ -9475,15 +10031,12 @@ class TomoGUI(QWidget):
         self._batch_active = False   # re-enable per-scan param load/save on clicks
 
         # ===== Kill all running processes =====
+        from .tomograd_jobs import stop_process
         for gpu_id, (process, file_info, job_recon_type) in list(self.batch_running_jobs.items()):
             try:
-                # Best-effort terminate → kill
-                try:
-                    process.terminate()
-                    if not process.waitForFinished(1500):
-                        process.kill()
-                except Exception:
-                    process.kill()
+                # terminate (process group in tomograd mode) -> kill after a grace period, without blocking
+                process.setProperty("tg_cancelled", True)
+                stop_process(process)
             except Exception:
                 pass
 
@@ -9588,7 +10141,7 @@ class TomoGUI(QWidget):
                                         f"temp_infer_gpu{gpu_id}.conf")
                 with open(temp_conf, "w") as f:
                     f.write(config_text)
-                cmd = ["tomocupy", str(recon_way),
+                cmd = [self._recon_exe(), str(recon_way),
                       "--reconstruction-type", "try",
                       "--config", temp_conf,
                       "--file-name", file_path,
@@ -9596,7 +10149,7 @@ class TomoGUI(QWidget):
                 if seed:
                     cmd += ["--rotation-axis", seed]
             else:
-                cmd = ["tomocupy", str(recon_way),
+                cmd = [self._recon_exe(), str(recon_way),
                       "--reconstruction-type", "try",
                       "--file-name", file_path,
                       "--rotation-axis-auto", "auto"]
@@ -9727,7 +10280,7 @@ class TomoGUI(QWidget):
             #always build cmd deterministically
             if rec_method == "manual":
                 cmd = [
-                    "tomocupy", str(recon_way),
+                    self._recon_exe(), str(recon_way),
                     "--reconstruction-type", recon_type,
                     "--config", temp_conf,
                     "--file-name", file_path,
@@ -9736,7 +10289,7 @@ class TomoGUI(QWidget):
                 ]
             else:
                 cmd = [
-                    "tomocupy", str(recon_way),
+                    self._recon_exe(), str(recon_way),
                     "--reconstruction-type", recon_type,
                     "--config", temp_conf,
                     "--file-name", file_path,
@@ -9745,7 +10298,7 @@ class TomoGUI(QWidget):
         else:
             if rec_method == "manual":
                 cmd = [
-                    "tomocupy", str(recon_way),
+                    self._recon_exe(), str(recon_way),
                     "--reconstruction-type", recon_type,
                     "--file-name", file_path,
                     "--rotation-axis-auto", rec_method,
@@ -9753,7 +10306,7 @@ class TomoGUI(QWidget):
                 ]
             else:
                 cmd = [
-                    "tomocupy", str(recon_way),
+                    self._recon_exe(), str(recon_way),
                     "--reconstruction-type", recon_type,
                     "--file-name", file_path,
                     "--rotation-axis-auto", "auto"
@@ -9816,7 +10369,10 @@ class TomoGUI(QWidget):
             + " ".join(str(a) for a in cmd)
         )
 
-        # Start process
+        # Start process (tomograd mode, local: in its own process group so Stop ends all of it)
+        if machine == "Local" and not use_terminal and self._tg_mode():
+            from .tomograd_jobs import session_cmd
+            cmd = session_cmd(cmd)
         p.start(str(cmd[0]), [str(a) for a in cmd[1:]])
 
         # Wait a moment for process to actually start
@@ -10218,6 +10774,8 @@ class TomoGUI(QWidget):
             lines.append(f"tomocupy: not on PATH here; the GUI's batch machine is {machine} "
                          f"(ssh {cfg.get('username', '')}@{cfg.get('hostname', machine)}, "
                          f"conda env {cfg.get('conda_env', '?')})")
+        lines.append(f"reconstruction backend: {self.recon_backend_box.currentText()} "
+                     f"(executable {self._recon_exe()})")
 
         path = self.highlight_scan
         if path:
@@ -10343,3 +10901,115 @@ if __name__ == "__main__":
     w.show()
     sys.exit(app.exec_())
 
+
+
+class _TomogradHost:
+    """Hooks of the tomograd tabs into TomoGUI (file list, COR field, viewer, log)."""
+
+    def __init__(self, gui):
+        self.g = gui
+
+    def current_file(self):
+        return self.g.highlight_scan
+
+    def current_cor(self):
+        try:
+            return float(self.g.cor_input.text().strip())
+        except (ValueError, AttributeError):
+            return None
+
+    def set_cor(self, c):
+        self.g.cor_input.setText(f"{float(c):.2f}")
+        try:
+            self.g.cor_method_box.setCurrentText("manual")
+        except Exception:
+            pass
+        # the Full button reads the COR column of the file's row
+        row = self.g.highlight_row
+        w = (self.g.batch_file_main_table.cellWidget(row, 2)
+             if row is not None else None)
+        if w is not None and hasattr(w, "setText"):
+            w.setText(f"{float(c):.2f}")
+        self.g.log_output.append(f"COR set to {float(c):.2f} (Try field and the file's COR column)")
+
+    def log(self, html_text):
+        self.g.log_output.append(html_text)
+
+    def show_images(self, paths, title):
+        self.g._tg_show_images(paths, title)
+
+    def device(self):
+        """Explicit device ($TOMOGRAD_AGENT_DEVICE) or None: then :meth:`gpu_index` is resolved in the helper
+        process (cuda:N when CUDA has it, else tomograd's automatic choice), so TomoGUI never touches CUDA."""
+        return os.environ.get("TOMOGRAD_AGENT_DEVICE") or None
+
+    def gpu_index(self):
+        try:
+            return int(self.g.cuda_box_try.value())
+        except Exception:
+            return None
+
+    def recon_folder(self, f=None):
+        return self.g._recon_folder(self.g.data_path.text().strip() or None)
+
+    def config_dir(self):
+        rf = self.recon_folder()
+        if not rf:
+            return os.path.join(os.path.expanduser("~"), ".tomogui", "tomograd")
+        return os.path.join(rf, "tomograd_configs")
+
+    def params_dir(self):
+        return self.g.data_path.text().strip()
+
+    def output_path(self, f, fmt):
+        stem = os.path.join(self.recon_folder() or (os.path.dirname(f) + "_rec"),
+                            f"{os.path.splitext(os.path.basename(f))[0]}_rec")
+        return {"hdf5": stem + ".h5", "zarr": stem + ".zarr", "ome-zarr": stem + ".zarr"}.get(fmt, stem)
+
+    def auto_nsino(self):
+        box = getattr(self.g, "auto_nsino_box", None)
+        return bool(box is not None and box.isChecked())
+
+
+class _ZarrVolume:
+    """Read-only zarr volume with the small h5py-like surface the viewer uses
+    (``vol['/exchange/data'][i]``, ``close()``)."""
+
+    def __init__(self, arr):
+        self._arr = arr
+
+    def __getitem__(self, key):
+        return self._arr
+
+    def close(self):
+        pass
+
+
+def _open_zarr_volume(path):
+    """Level-0 array of a zarr / OME-Zarr store, or None (zarr missing / not 3-D)."""
+    try:
+        import zarr
+    except ImportError:
+        return None
+    try:
+        node = zarr.open(path, mode="r")
+        if hasattr(node, "shape"):
+            arr = node
+        else:
+            arr = None
+            ms = (node.attrs.asdict() if hasattr(node.attrs, "asdict") else dict(node.attrs))
+            ms = ms.get("multiscales") or (ms.get("ome") or {}).get("multiscales")
+            if ms:
+                arr = node[ms[0]["datasets"][0]["path"]]
+            else:
+                for name in ("0", "volume", "exchange/data", "data"):
+                    try:
+                        arr = node[name]
+                        break
+                    except Exception:
+                        continue
+        if arr is None or len(arr.shape) != 3:
+            return None
+        return _ZarrVolume(arr)
+    except Exception:
+        return None

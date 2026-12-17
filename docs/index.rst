@@ -31,6 +31,8 @@ TomoGUI provides an intuitive interface for:
   batch (Try + AI COR → Full → optional TomoLog upload)
 - **Blocked-view detection** and **camera-rotation (CamRot)** estimates
 - **tomogui-cli** — the same reconstructions without a display
+- **tomograd mode** — the same workflow with tomograd as the reconstruction
+  engine and tomograd-native parameter tabs (see :doc:`user_guide/tomograd_mode`)
 - **Fix COR Outliers** — detects and corrects bad CORs within filename-based
   series using median + MAD, capped by a user-configurable max delta
 - **Series-aware batch operations** — visual series tinting in the table,
@@ -124,6 +126,7 @@ Table of Contents
    user_guide/ai_reco
    user_guide/batch_processing
    user_guide/cli
+   user_guide/tomograd_mode
    user_guide/themes
 
 .. toctree::

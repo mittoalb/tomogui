@@ -45,6 +45,27 @@ CLI entry point (headless phases: try / ai / full / tomolog):
 tomogui-cli --help
 ```
 
+## tomograd mode
+
+TomoGUI can also reconstruct with tomograd.
+Install TomoGUI **into the tomograd conda env** and pick backend `tomograd` on
+the Main tab: the TomoCuPy parameter tabs are replaced by tomograd-native tabs
+(Input, Preprocessing, Phase, Geometry, Reconstruction, Output, Run) generated
+at runtime from tomograd's schema; Try / Full / View / batch / Recon Folder
+work as usual and run `tomogui-tomograd` (tomograd `center_sweep` for Try,
+`tomograd recon` for Full, TomoCuPy output layout).
+
+```bash
+conda activate tomograd
+pip install -e .            # adds PyQt5, pyqtgraph, VisPy, ... to the env
+tomogui                     # backend box: tomocupy | tomograd | tomograd-tomocupy
+```
+
+`tomocupy` is still available from that GUI (run from its own env:
+path field → `$TOMOCUPY_EXE` → `PATH` → `~/miniconda3/envs/tomocupy/bin/tomocupy`).
+A TomoGUI installed in the TomoCuPy env is unchanged (no tomograd entry).
+Details: [docs/user_guide/tomograd_mode.rst](docs/user_guide/tomograd_mode.rst).
+
 ## Dependencies at a glance
 
 GUI: PyQt5, pyqtgraph, VisPy, PyOpenGL
