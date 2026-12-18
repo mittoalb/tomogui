@@ -674,6 +674,30 @@ class TomoGUI(QWidget):
         self.cuda_full_box.setFixedWidth(44)
         self.cuda_full_box.setStyleSheet("QSpinBox { font-size: 10.5pt; }")
         single_full_ops.addWidget(self.cuda_full_box)
+        # tomograd mode: one GPU (the box above), every idle GPU of the node, or several nodes (MPI)
+        self.gpu_mode_box = QComboBox()
+        self.gpu_mode_box.addItems(["Single GPU", "Multi GPU", "Multi node"])
+        self.gpu_mode_box.setStyleSheet("QComboBox { font-size: 10.5pt; }")
+        self.gpu_mode_box.setToolTip(
+            "tomograd Full reconstructions:\n"
+            "Single GPU - the GPU in the box on the left.\n"
+            "Multi GPU - every idle GPU of this machine (GPUs busy with other jobs are skipped), one MPI rank "
+            "per GPU.\n"
+            "Multi node - MPI over the hosts in the field on the right, e.g. 'tomo2:1 tomo3:1 tomo5:0,1,2,3' "
+            "(host:GPU indices). Needs passwordless ssh, the same conda env on every host and the data and "
+            "Recon Folder on a shared filesystem.")
+        single_full_ops.addWidget(self.gpu_mode_box)
+        self.gpu_hosts_input = QLineEdit()
+        self.gpu_hosts_input.setPlaceholderText("tomo2:1 tomo3:1")
+        self.gpu_hosts_input.setToolTip("Multi node: host:GPU[,GPU] entries separated by spaces")
+        self.gpu_hosts_input.setFixedWidth(150)
+        self.gpu_hosts_input.setVisible(False)
+        single_full_ops.addWidget(self.gpu_hosts_input)
+
+        def _gpu_mode_changed(t):
+            self.gpu_hosts_input.setVisible(t == "Multi node")
+            self.cuda_full_box.setEnabled(t == "Single GPU")
+        self.gpu_mode_box.currentTextChanged.connect(_gpu_mode_changed)
         self.full_btn = QPushButton(" Full ")
         self.full_btn.setStyleSheet("QPushButton { font-size: 11pt; font-weight:bold; }")
         self.full_btn.clicked.connect(self.full_reconstruction)
@@ -1092,6 +1116,13 @@ class TomoGUI(QWidget):
         self.claude.send_btn.clicked.connect(lambda: self.log_tabs.setCurrentWidget(self.claude.view))
         self.claude.input.returnPressed.connect(lambda: self.log_tabs.setCurrentWidget(self.claude.view))
         log_box.addWidget(self.log_tabs, 1)
+        # completion bar of the running reconstruction (tomograd and tomocupy progress lines); hidden when idle
+        self.run_progress = QProgressBar()
+        self.run_progress.setRange(0, 1000)
+        self.run_progress.setTextVisible(True)
+        self.run_progress.setFormat("")
+        self.run_progress.setVisible(False)
+        log_box.addWidget(self.run_progress)
         log_box.addWidget(self.claude.bar)
 
         self.main_vsplit = QSplitter(Qt.Vertical)
@@ -3677,6 +3708,10 @@ class TomoGUI(QWidget):
     def _apply_backend_mode(self, *_):
         """Show the tomograd tabs in tomograd mode, the TomoCuPy tabs otherwise."""
         tg = self._tg_mode()
+        if getattr(self, "gpu_mode_box", None) is not None:   # Single / Multi GPU / Multi node: tomograd only
+            self.gpu_mode_box.setVisible(tg)
+            self.gpu_hosts_input.setVisible(tg and self.gpu_mode_box.currentText() == "Multi node")
+            self.cuda_full_box.setEnabled(not tg or self.gpu_mode_box.currentText() == "Single GPU")
         for page in self._tomocupy_tab_pages:
             self.tabs.setTabVisible(self.tabs.indexOf(page), not tg)
         for page in self._tg_tab_pages:
@@ -4075,6 +4110,8 @@ class TomoGUI(QWidget):
             "cor_method_full": self.cor_full_method.currentText(),
             "cuda_try":        self.cuda_box_try.value(),
             "cuda_full":       self.cuda_full_box.value(),
+            "gpu_mode":        self.gpu_mode_box.currentText(),
+            "gpu_hosts":       self.gpu_hosts_input.text(),
             "use_conf":        self.use_conf_box.isChecked(),
             "config_try":      self.config_editor_try.toPlainText(),
             "config_full":     self.config_editor_full.toPlainText(),
@@ -4110,6 +4147,9 @@ class TomoGUI(QWidget):
             self.cor_full_method.setCurrentText(params.get("cor_method_full", "manual"))
             self.cuda_box_try.setValue(int(params.get("cuda_try", 0)))
             self.cuda_full_box.setValue(int(params.get("cuda_full", 0)))
+            if params.get("gpu_mode"):
+                self.gpu_mode_box.setCurrentText(str(params["gpu_mode"]))
+            self.gpu_hosts_input.setText(str(params.get("gpu_hosts", "") or ""))
             self.use_conf_box.setChecked(bool(params.get("use_conf", False)))
             self.config_editor_try.setPlainText(params.get("config_try", ""))
             self.config_editor_full.setPlainText(params.get("config_full", ""))
@@ -4860,6 +4900,9 @@ class TomoGUI(QWidget):
         self._warn_recon_ignored(cmd)
         cmd = self._inject_auto_nsino(cmd)
         cmd = self._inject_auto_rows(cmd)
+        cmd, multi = self._inject_gpu_mode(cmd)
+        if multi:
+            cuda_devices = None      # the runner picks the GPUs (idle ones / the host list)
 
         # Single-file Try / Full / AI Reco / CamRot go to the machine selected
         # in the Batch controls, set up like a batch job (conda env, GPU,
@@ -4932,6 +4975,7 @@ class TomoGUI(QWidget):
             elif code != 0:
                 self.log_output.append(f'<span style="color:red;">[{name}] failed (exit code {code}), see the messages above</span>')
             result["code"] = code
+            self._hide_run_progress()
             if loop is not None:
                 loop.quit()
 
@@ -5758,7 +5802,8 @@ class TomoGUI(QWidget):
             cor_method = self.cor_full_method.currentText()
             gpu = str(self.cuda_full_box.value())
             # One-shot VRAM guard (single-file Full, manual GPU pick).
-            if not self._check_gpu_vram(int(gpu), self._selected_machine(), os.path.basename(proj_file)):
+            if self._gpu_mode()[0] == "single" and not self._check_gpu_vram(
+                    int(gpu), self._selected_machine(), os.path.basename(proj_file)):
                 return
             cor_value = None
             if cor_method == "manual":
@@ -5860,6 +5905,11 @@ class TomoGUI(QWidget):
                         return False
                     else:
                         self.log_output.append(f'<span style="color:red;">Full recon {proj_file} failed</span>')
+                        if self._tg_mode():
+                            from .tomograd_backend import error_advice
+                            adv = error_advice(code)
+                            if adv:
+                                self.log_output.append(f'<span style="color:orange;">tomograd (exit {code}): {adv}</span>')
                         return False
                 finally:
                     _cleanup()
@@ -8690,6 +8740,27 @@ class TomoGUI(QWidget):
             f'--nsino {ns}</span>')
         return list(cmd) + ["--nsino", str(ns)]
 
+    def _gpu_mode(self):
+        """('single'|'multi'|'nodes', hosts) of the GPU mode selector (tomograd mode only)."""
+        box = getattr(self, "gpu_mode_box", None)
+        if box is None or not self._tg_mode():
+            return "single", ""
+        mode = {"Multi GPU": "multi", "Multi node": "nodes"}.get(box.currentText(), "single")
+        return mode, self.gpu_hosts_input.text().strip()
+
+    def _inject_gpu_mode(self, cmd):
+        """tomograd Full: pass --gpu-mode (and --hosts) to tomogui-tomograd. Returns (cmd, multi)."""
+        if (not cmd or self._cmd_exe(cmd) != "tomogui-tomograd"
+                or self._cmd_value(cmd, "--reconstruction-type") != "full" or "--gpu-mode" in cmd):
+            return cmd, False
+        mode, hosts = self._gpu_mode()
+        if mode == "single":
+            return cmd, False
+        cmd = list(cmd) + ["--gpu-mode", mode]
+        if mode == "nodes":
+            cmd += ["--hosts", hosts]
+        return cmd, True
+
     def _inject_auto_rows(self, cmd):
         """With *Auto rows* ticked, give a full reconstruction --start-row /
         --end-row around the sample, found from the first projection (about
@@ -10400,6 +10471,35 @@ class TomoGUI(QWidget):
         r"^\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})(?:,\d+)? - ")
     _PROGRESS_RE = __import__("re").compile(
         r"queue size\s*\d+\s*\|\s*(.*?)\s*\|.*\|\s*([\d.]+)%")
+    # tomograd >= 2026-12: "reconstruction [####----] 50.0% | 1213/2426 slices | 9.8 slices/s | elapsed 2m04s | ETA 2m03s"
+    _TG_PROGRESS_RE = __import__("re").compile(
+        r"(reconstruction|staging pass) \[[#-]*\]\s*([\d.]+)%\s*\|\s*(\d+)/(\d+) (\w+)"
+        r"(?:.*?elapsed ([\dhms?]+))?(?:.*?ETA ([\dhms?]+))?")
+
+    def _show_run_progress(self, name, label, pct, detail=""):
+        """Update the completion bar under the log (``pct`` in 0..100)."""
+        bar = getattr(self, "run_progress", None)
+        if bar is None:
+            return
+        try:
+            bar.setVisible(True)
+            bar.setValue(int(round(10 * max(0.0, min(100.0, pct)))))
+            bar.setFormat(f"{name}: {label} {pct:.1f} %" + (f" | {detail}" if detail else ""))
+        except RuntimeError:          # widget deleted (window closing)
+            pass
+
+    def _hide_run_progress(self):
+        bar = getattr(self, "run_progress", None)
+        if bar is None:
+            return
+        try:
+            if not any(True for _ in (getattr(self, "process", None) or [])):
+                bar.setVisible(False)
+                bar.setValue(0)
+                bar.setFormat("")
+        except RuntimeError:
+            pass
+
     _TOMOCUPY_NOISE_PATTERNS = (
         __import__("re").compile(r"^\s*rm: cannot remove "),
         __import__("re").compile(r"^\s*Downsample factor is \d+\. No resizing applied"),
@@ -10455,9 +10555,25 @@ class TomoGUI(QWidget):
             line = self._ANSI_RE.sub("", raw).rstrip()
             if not line.strip():
                 continue
+            mg = self._TG_PROGRESS_RE.search(line)
+            if mg:
+                label, pct = mg.group(1), float(mg.group(2))
+                detail = f"{mg.group(3)}/{mg.group(4)} {mg.group(5)}"
+                if mg.group(6):
+                    detail += f" | elapsed {mg.group(6)}"
+                if mg.group(7):
+                    detail += f" | ETA {mg.group(7)}"
+                self._show_run_progress(base, label, pct, detail)
+                step = int(pct // 10)
+                if st["pct"].get(label) == step and not show_all:
+                    continue
+                st["pct"][label] = step
+                out.append(("#1a8cff", f"{label} {pct:.0f} % ({detail})"))
+                continue
             m = self._PROGRESS_RE.search(line)
             if m:
                 label, pct = m.group(1) or "progress", float(m.group(2))
+                self._show_run_progress(base, label, pct)
                 step = int(pct // 10)
                 if st["pct"].get(label) == step:
                     continue

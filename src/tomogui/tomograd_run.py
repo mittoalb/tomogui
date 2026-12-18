@@ -51,6 +51,9 @@ def _fail(err, code=None) -> int:
         _log(f"{e.get('code', '')}: {e.get('message')}", "ERROR")
         if e.get("hint"):
             _log(f"hint: {e.get('hint')}", "WARNING")
+        from .tomograd_backend import error_advice
+        if error_advice(e.get("code")):
+            _log(error_advice(e.get("code")), "WARNING")
         for line in (e.get("details") or {}).get("log_tail", [])[-10:] if isinstance(e.get("details"), dict) else []:
             _log(f"  {line}", "ERROR")
         return int(code or e.get("exit_code") or 5)
@@ -134,6 +137,15 @@ def _tomograd_exe() -> str:
     return shutil.which("tomograd") or "tomograd"
 
 
+def TB_shared_ok(path: str) -> bool:
+    """False when ``path`` is on a local filesystem (other nodes cannot see it); True when shared or unknown."""
+    try:
+        from tomograd.io.scratch import is_network_fs
+        return is_network_fs(os.path.dirname(os.path.abspath(path)) or "/") is not False
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="tomogui-tomograd",
@@ -166,7 +178,90 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--overwrite", action="store_true", help="replace an existing full output")
     p.add_argument("--dry-run", action="store_true", help="full: validate and plan, write nothing")
     p.add_argument("--device", default=None, help="try: torch device (default: auto)")
+    p.add_argument("--gpu-mode", default="single", choices=["single", "multi", "nodes"],
+                   help="full: single = one GPU (CUDA_VISIBLE_DEVICES from TomoGUI); multi = every idle GPU of "
+                        "this node, one MPI rank per GPU; nodes = MPI over --hosts (one rank per listed GPU)")
+    p.add_argument("--hosts", default="",
+                   help="full, --gpu-mode nodes: 'host:gpu,gpu host2:gpu' (GPU indices per host; 'host' alone "
+                        "= one rank, tomograd picks the GPU); separators: space, '+' or ';'")
     return p
+
+
+def parse_hosts(spec: str):
+    """'tomo2:1 tomo3:1 tomo5:0,1,2,3' -> [("tomo2", [1]), ("tomo3", [1]), ("tomo5", [0, 1, 2, 3])];
+    'host' alone -> (host, []) (one rank). Raises ValueError on bad GPU indices."""
+    import re
+    out = []
+    for item in [x for x in re.split(r"[\s+;]+", spec or "") if x]:
+        host, _, g = item.partition(":")
+        gpus = [int(v) for v in g.split(",") if v.strip()] if g else []
+        if not host:
+            raise ValueError(f"empty host name in {item!r}")
+        out.append((host, gpus))
+    return out
+
+
+def _mpirun_exe() -> Optional[str]:
+    for name in ("mpirun", "mpiexec"):
+        cand = os.path.join(os.path.dirname(sys.executable), name)
+        if os.path.exists(cand):
+            return cand
+    return shutil.which("mpirun") or shutil.which("mpiexec")
+
+
+def _mpi_ready() -> Optional[str]:
+    """None if mpi4py and mpirun are usable, else the reason."""
+    try:
+        import mpi4py  # noqa: F401
+    except Exception:
+        return ("mpi4py is not installed in this environment (conda install -c conda-forge mpi4py openmpi, "
+                "or pip install mpi4py)")
+    if _mpirun_exe() is None:
+        return "no mpirun / mpiexec found next to this Python or on PATH (conda install -c conda-forge openmpi)"
+    return None
+
+
+def _idle_gpus():
+    """Indices of the idle GPUs of this node (tomograd's own choice: busy GPUs of other users are skipped)."""
+    try:
+        import torch
+        from tomograd.runtime.device import free_cuda_devices
+        n = torch.cuda.device_count()
+        if n == 0:
+            return [], "no CUDA GPU visible"
+        return free_cuda_devices(n)
+    except Exception as e:  # noqa: BLE001
+        return [], f"GPU query failed: {e}"
+
+
+def mpi_command(exe, cfg_path, layout, extra=None):
+    """mpirun command: one rank per GPU of ``layout`` [(host or None, [gpus])], an MPMD block per host so every
+    host gets its own CUDA_VISIBLE_DEVICES. Open MPI over TCP by default (works without InfiniBand setup);
+    $TOMOGUI_MPI_ARGS adds/overrides options (e.g. "--mca plm_rsh_args '-i ~/.ssh/key'")."""
+    import shlex
+    mpirun = _mpirun_exe()
+    prefix = os.path.dirname(os.path.dirname(mpirun))
+    env_args = []
+    for k in ("PATH", "LD_LIBRARY_PATH", "HDF5_USE_FILE_LOCKING", "TOMOGRAD_LOG_COLOR", "TOMOGRAD_AGENT_OUTPUT_ROOTS"):
+        if os.environ.get(k) is not None:
+            env_args += ["-x", k]
+    cmd = [mpirun]
+    if "open" in os.path.basename(os.path.realpath(mpirun)).lower() or os.path.exists(os.path.join(prefix, "bin",
+                                                                                                    "ompi_info")):
+        cmd += ["--prefix", prefix, "--bind-to", "none", "--mca", "pml", "ob1", "--mca", "btl", "self,vader,tcp"]
+    cmd += shlex.split(os.environ.get("TOMOGUI_MPI_ARGS", "")) + env_args
+    run = [exe, "recon", cfg_path, "--set", "distributed.enabled=true", "--set", "distributed.mode=mpi"] + list(extra or [])
+    for i, (host, gpus) in enumerate(layout):
+        if i:
+            cmd.append(":")
+        n = max(1, len(gpus))
+        if host:
+            cmd += ["-H", f"{host}:{n}"]
+        cmd += ["-n", str(n)]
+        if gpus:
+            cmd += ["-x", "CUDA_VISIBLE_DEVICES=" + ",".join(str(g) for g in gpus)]
+        cmd += run
+    return cmd
 
 
 def _load_partial(path):
@@ -384,7 +479,9 @@ def main(argv=None) -> int:
         if ar is not None:
             cfg["input"]["rows"] = [int(ar[0]), int(ar[1])]
             _log(f"Auto rows: rows {ar[0]}-{ar[1]}")
-    if not (partial.get("input") or {}).get("staging_path"):
+    if args.gpu_mode == "nodes" and not (partial.get("input") or {}).get("staging_path"):
+        pass        # several nodes: a staging copy must be on a shared filesystem (tomograd's default), not /dev/shm
+    elif not (partial.get("input") or {}).get("staging_path"):
         sp = _local_staging(info, cfg["input"].get("rows"), scan)
         if sp:
             cfg["input"]["staging_path"] = sp
@@ -425,13 +522,43 @@ def main(argv=None) -> int:
     _log(f"full: centre {center}, rows {cfg['input'].get('rows') or 'all'}, output {out_path}, config {cfg_path}")
     exe = _tomograd_exe()
     cmd = [exe, "recon", cfg_path]
-    if args.dry_run:
-        cmd.append("--dry-run")
+    extra = ["--dry-run"] if args.dry_run else []
+    cmd += extra
+    if args.gpu_mode in ("multi", "nodes"):
+        why = _mpi_ready()
+        if args.gpu_mode == "nodes":
+            try:
+                layout = parse_hosts(args.hosts)
+            except ValueError as e:
+                return _fail(f"Multi node: bad host list {args.hosts!r}: {e} (format: 'host:gpu,gpu host2:gpu')", 2)
+            if not layout:
+                return _fail("Multi node: no hosts given (format: 'host:gpu,gpu host2:gpu', e.g. 'tomo2:1 tomo3:1')", 2)
+            if why:
+                return _fail(f"Multi node needs MPI: {why}", 2)
+            if not TB_shared_ok(out_path):
+                _log(f"Multi node: the output {out_path} must be on a filesystem every node mounts", "WARNING")
+            cmd = mpi_command(exe, cfg_path, layout, extra)
+            _log(f"Multi node: {sum(max(1, len(g)) for _, g in layout)} rank(s) on "
+                 + ", ".join(f"{h}" + (f" GPU {','.join(map(str, g))}" if g else "") for h, g in layout))
+        else:
+            idx, reason = _idle_gpus()
+            if len(idx) <= 1:
+                _log(f"Multi GPU: only {len(idx)} usable GPU ({reason}); running on one GPU", "WARNING")
+                if idx:
+                    os.environ["CUDA_VISIBLE_DEVICES"] = str(idx[0])
+            elif why:
+                _log(f"Multi GPU without MPI ({why}): one process drives GPUs {idx}, which scales poorly; "
+                     "install mpi4py + openmpi for one rank per GPU", "WARNING")
+                os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, idx))
+                cmd = [exe, "recon", cfg_path, "--set", f"runtime.devices=[{','.join(str(i) for i in range(len(idx)))}]"] + extra
+            else:
+                cmd = mpi_command(exe, cfg_path, [(None, idx)], extra)
+                _log(f"Multi GPU: {len(idx)} rank(s), GPUs {idx} ({reason})")
     _log("running: " + " ".join(cmd))
     sys.stdout.flush()
     sys.stderr.flush()
     try:
-        os.execv(exe, cmd)          # replace this process: TomoGUI's Stop kills tomograd itself
+        os.execv(cmd[0], cmd)       # replace this process: TomoGUI's Stop kills tomograd (or mpirun) itself
     except OSError as e:
         return _fail(f"cannot start {exe}: {e}", 5)
     return 0

@@ -62,8 +62,10 @@ ADVANCED = {
     "reconstruction.view_batch", "reconstruction.geometry_path",
     "output.restart", "output.parallel_hdf5", "output.compression_level", "output.ome_zarr",
     "output.lossy", "output.multiscale",
+    "runtime.backend", "runtime.devices",  # device choice is automatic (best free GPU, else CPU); advanced override only
     "runtime.prefetch", "runtime.reader_threads", "runtime.writer_threads", "runtime.kernel_backend",
-    "runtime.profile", "distributed",
+    "runtime.profile", "runtime.numa", "runtime.local_scratch", "reconstruction.tiling_groups",
+    "output.sharding", "output.qc", "output.fsync", "runtime.profile", "distributed",
     "geometry.translations_file", "geometry.volume_nz", "geometry.volume_shape_yx",
 }
 # Geometry tab: type-specific groups (title, caption, keys, geometry types it is shown for; None = all).
@@ -1275,6 +1277,8 @@ class TomogradPanel:
             ("Validate", self.validate, "tomograd validate_config for the selected file"),
             ("Estimate resources", self.estimate, "memory per chunk, disk, rough time (runs in a helper "
                                                   "process; click again to cancel)"),
+            ("Verify output", self.verify, "tomograd verify of the finished reconstruction of the selected "
+                                           "file: completeness, checksums, NaN/Inf, outlier chunks (pass / fail)"),
             ("Show YAML", self.show_yaml, "the complete config that Full would run"),
             ("Save YAML...", self.save_yaml, "save the complete tomograd config"),
             ("Load YAML...", self.load_yaml, "load a tomograd config into the tabs"),
@@ -1283,6 +1287,8 @@ class TomogradPanel:
             b.setToolTip(tip)
             if slot == self.estimate:
                 self._bind(b, "estimate_resources", self.estimate)
+            elif slot == self.verify:
+                self._bind(b, "verify_reconstruction", self.verify)
             else:
                 b.clicked.connect(lambda _=False, slot=slot: slot())
             self.run_buttons[text] = b
@@ -1511,6 +1517,22 @@ class TomogradPanel:
             return
         if self.run_tool("estimate_resources", req, lambda r: self.run_text.setPlainText(TB.format_estimate(r))):
             self.run_text.setPlainText("estimating ... (click Estimate resources again to cancel)")
+
+    def verify(self):
+        f = self.host.current_file()
+        if not f:
+            self.run_text.setPlainText("select a file in the Main tab first")
+            return
+        out = self.host.output_path(f, self.output_format())
+        if not os.path.exists(out):
+            self.run_text.setPlainText(f"no reconstruction to verify yet: {out}")
+            return
+        req = self.tool_request("verify_reconstruction", f, output=out,
+                                roots=[os.path.dirname(os.path.abspath(out)), self.host.config_dir()])
+        if req is None:
+            return
+        if self.run_tool("verify_reconstruction", req, lambda r: self.run_text.setPlainText(TB.format_verify(r))):
+            self.run_text.setPlainText("verifying ... (click Verify output again to cancel)")
 
     def show_yaml(self):
         def _done(cfg, r):

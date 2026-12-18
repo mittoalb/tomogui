@@ -510,6 +510,41 @@ def format_find_center(r: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# what to do for the common tomograd failures (error code -> advice shown with the message)
+ERROR_ADVICE = {
+    "output_exists": "the output exists from a run with a different config: choose a new Recon Folder / output "
+                     "path, or tick 'Overwrite existing outputs' (Output tab) to replace it",
+    "output_not_allowed": "the output directory is not writable or not allowed: choose another Recon Folder",
+    "output_inside_input": "the output must not be inside the raw-data directory: choose another Recon Folder",
+    "resource_insufficient": "not enough memory or disk (disk full?): free space, choose another Recon Folder, "
+                             "or lower reconstruction.output_chunk_slices / enable tiling",
+}
+EXIT_ADVICE = {2: "configuration or output-path problem (see the message above; output exists / not writable: "
+                  "new Recon Folder or 'Overwrite existing outputs')",
+               3: "input data problem (file unreadable or inconsistent)",
+               4: "resource problem (memory or disk full): free space or use a smaller chunk / tiling",
+               75: "stopped before the time limit: run Full again to resume"}
+
+
+def error_advice(code) -> str:
+    """Advice for an error code (string) or a process exit code (int); '' when there is none."""
+    return (ERROR_ADVICE.get(code) if isinstance(code, str) else EXIT_ADVICE.get(code)) or ""
+
+
+def format_verify(r: Dict[str, Any]) -> str:
+    if not r.get("ok"):
+        e = r.get("error", {})
+        return f"verify failed: {e.get('message')}\nhint: {e.get('hint')}"
+    lines = [f"verification: {str(r.get('status')).upper()}"]
+    for k, v in (r.get("checks") or {}).items():
+        lines.append(f"  {k}: {v.get('status', v) if isinstance(v, dict) else v}")
+    if r.get("rerun_chunks"):
+        lines.append(f"chunks to re-run: {r['rerun_chunks']}")
+    for a in r.get("actions") or []:
+        lines.append(f"action: {a}")
+    return "\n".join(lines)
+
+
 def format_estimate(r: Dict[str, Any]) -> str:
     if not r.get("ok"):
         e = r.get("error", {})

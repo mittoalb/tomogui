@@ -121,6 +121,11 @@ def run(req: Dict[str, Any]) -> Dict[str, Any]:
             return _err("config_invalid", str(e), exit_code=2)
         return tools.estimate_resources(cfg)
 
+    if op == "verify_reconstruction":               # `tomograd verify`: read-only check of a finished output
+        if dev:
+            kw["device"] = dev
+        return tools.verify_reconstruction(req["output"], **kw)
+
     if op == "find_mosaic_offsets":
         return tools.find_mosaic_offsets(**kw)
 

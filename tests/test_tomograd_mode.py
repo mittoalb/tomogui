@@ -624,6 +624,8 @@ def _other_value(fw):
         return float(v)
     if s.kind == "str":
         return "tomogui_test"
+    if s.kind == "numbers" and s.length:
+        return [float(i + 1) for i in range(s.length)]
     return [1, 2]                                    # YAML text: any YAML value
 
 
@@ -921,3 +923,11 @@ def test_vectors_file_survives_selecting_the_scan(app, synth, tmp_path, monkeypa
     g.on_table_row_clicked(rB, 1)                            # ... and no edit since: B's saved values
     assert P.fields["geometry.type"].get() == "parallel"
     P.shutdown()
+
+
+def test_error_advice_and_verify_format():
+    from tomogui import tomograd_backend as TB
+    assert "Overwrite" in TB.error_advice("output_exists")
+    assert "disk" in TB.error_advice(4)
+    assert TB.error_advice("nope") == ""
+    assert "PASS" in TB.format_verify({"ok": True, "status": "pass", "checks": {"complete": {"status": "pass"}}})
