@@ -136,6 +136,7 @@ def test_csv(tmp_path):
 def test_resolution_tab_computes_and_plots(tmp_path):
     pytest.importorskip("PyQt5")
     from PyQt5.QtWidgets import QApplication
+
     from tomogui.fsc_tab import FSCTab, _Worker
     app = QApplication.instance() or QApplication([])  # noqa: F841  keep a reference
     rng = np.random.default_rng(7)
@@ -165,3 +166,51 @@ def test_resolution_tab_computes_and_plots(tmp_path):
     w.done.connect(out.append)
     w.run()
     assert "error" in out[0]
+
+
+def test_resolution_tab_uses_the_selected_scan(tmp_path):
+    """Volume = the selected scan's full reconstruction, pixel size from its metadata, binning from widths."""
+    pytest.importorskip("PyQt5")
+    import h5py
+    from PyQt5.QtWidgets import QApplication, QLineEdit
+
+    from tomogui.fsc_tab import FSCTab
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    data = tmp_path / "scans"
+    data.mkdir()
+    scan = data / "s_001.h5"
+    with h5py.File(scan, "w") as f:
+        f["/exchange/data"] = np.zeros((2, 4, 256), np.uint16)
+        d = f.create_dataset("/measurement/instrument/detection_system/objective/resolution", data=[44.0])
+        d.attrs["units"] = "nm"
+    rec_dir = tmp_path / "scans_rec"
+    rec_dir.mkdir()
+    with h5py.File(rec_dir / "s_001_rec.h5", "w") as f:
+        f["/exchange/data"] = np.zeros((64, 64, 64), np.float32)
+
+    class Host:                                       # the parts of the main window the tab uses
+        highlight_scan = str(scan)
+        data_path = QLineEdit(str(data))
+
+        def _recon_folder(self, df):
+            return f"{df}_rec"
+
+        def _resolve_full_recon(self, df, name):
+            p = os.path.join(self._recon_folder(df), f"{name}_rec.h5")
+            return {"kind": "h5", "h5_path": p} if os.path.isfile(p) else {"kind": None}
+
+        def _read_pixel_size_from_h5(self, path):
+            with h5py.File(path, "r") as f:
+                return float(f["/measurement/instrument/detection_system/objective/resolution"][0]) * 1e-3, \
+                    f["/exchange/data"].shape[-1]
+
+    t = FSCTab(Host())
+    assert t.sync_from_host()
+    assert t.path_a.text() == str(rec_dir / "s_001_rec.h5")
+    assert t.px.value() == pytest.approx(0.044) and int(t.binning.currentData()) == 4
+    assert t.pixel_size_um() == pytest.approx(0.176)
+    assert not t.sync_from_host()                     # same scan: no refill (keeps manual edits)
+    t.path_a.setText("manual.npy")
+    assert t.sync_from_host(force=True) and t.path_a.text().endswith("s_001_rec.h5")
+    Host.highlight_scan = None
+    assert not t.sync_from_host(force=True) and "No scan selected" in t.src.text()

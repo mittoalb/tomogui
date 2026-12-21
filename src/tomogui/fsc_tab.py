@@ -6,6 +6,8 @@ Only a cube of ``Region`` voxels is read, so it works on volumes of any size.
 from __future__ import annotations
 
 import os
+
+import numpy as np
 from typing import Any, Dict, Optional
 
 from PyQt5.QtCore import QThread, pyqtSignal
@@ -65,6 +67,7 @@ class FSCTab(QWidget):
         super().__init__(parent)
         self.host = host
         self.worker: Optional[_Worker] = None
+        self._synced_scan: Optional[str] = None
         self.result: Optional[Dict[str, Any]] = None
         lay = QVBoxLayout(self)
 
@@ -82,6 +85,16 @@ class FSCTab(QWidget):
         self.dataset = QLineEdit()
         self.dataset.setPlaceholderText("auto (/exchange/data or the first 3-D dataset)")
         fl.addRow("HDF5/Zarr dataset", self.dataset)
+        row = QHBoxLayout()
+        self.sync_btn = QPushButton("Use selected scan")
+        self.sync_btn.setToolTip("Fill the volume, pixel size and binning from the scan selected in the Main "
+                                 "tab: its full reconstruction and the pixel size in its metadata.")
+        self.sync_btn.clicked.connect(lambda: self.sync_from_host(force=True))
+        self.src = QLabel("")
+        self.src.setWordWrap(True)
+        row.addWidget(self.sync_btn)
+        row.addWidget(self.src, 1)
+        fl.addRow("", row)
         lay.addWidget(g)
 
         g = QGroupBox("Pixel size and region")
@@ -193,6 +206,92 @@ class FSCTab(QWidget):
         tm = getattr(host, "theme_manager", None)
         if tm is not None and hasattr(tm, "register_callback"):
             tm.register_callback(self._on_theme_changed)
+
+    # ------------------------------------------------------------------------------------------ selected scan
+    def selected_scan(self) -> Optional[str]:
+        """Raw projection file highlighted in the Main tab's table, if any."""
+        p = getattr(self.host, "highlight_scan", None)
+        return p if isinstance(p, str) and p and os.path.isfile(p) else None
+
+    def _recon_of(self, scan: str) -> Optional[str]:
+        """Full reconstruction of ``scan`` (``<recon folder>/<name>_rec.h5``, ``_rec/`` TIFFs or ``.zarr``)."""
+        g = self.host
+        data_folder = (g.data_path.text().strip() if hasattr(g, "data_path") else "") or os.path.dirname(scan)
+        name = os.path.splitext(os.path.basename(scan))[0]
+        try:
+            info = g._resolve_full_recon(data_folder, name)
+        except Exception:  # noqa: BLE001
+            info = {}
+        if info.get("kind") in ("h5", "zarr"):
+            return info["h5_path"]
+        if info.get("kind") == "tiff":
+            return os.path.dirname(info["tiff_files"][0])
+        try:
+            base = os.path.join(g._recon_folder(data_folder), f"{name}_rec")
+        except Exception:  # noqa: BLE001
+            return None
+        for cand in (base + ".h5", base + ".zarr", base + ".ome.zarr", base):
+            if os.path.exists(cand):
+                return cand
+        return None
+
+    @staticmethod
+    def _width(path: str, dataset: str = "") -> Optional[int]:
+        try:
+            vol, close = F.open_volume(path, dataset or None)
+            try:
+                return int(vol.shape[-1])
+            finally:
+                close()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def sync_from_host(self, force: bool = False) -> bool:
+        """Fill volume, pixel size (scan metadata) and binning (raw width / volume width) from the scan
+        selected in the Main tab. Without ``force`` only when the selection changed since the last fill."""
+        scan = self.selected_scan()
+        if scan is None:
+            if force:
+                self.src.setText("No scan selected: click a row in the Main tab's table first.")
+            return False
+        if not force and scan == self._synced_scan:
+            return False
+        self._synced_scan = scan
+        rec = self._recon_of(scan)
+        px, raw_w = (None, None)
+        try:
+            px, raw_w = self.host._read_pixel_size_from_h5(scan)
+        except Exception:  # noqa: BLE001
+            pass
+        msg = [os.path.basename(scan)]
+        if rec:
+            self.path_a.setText(rec)
+            self.path_b.clear()
+            msg.append(f"reconstruction {os.path.basename(rec.rstrip('/'))}")
+        else:
+            self.path_a.clear()
+            msg.append("no full reconstruction found (run Full first, or choose a file)")
+        if px:
+            self.px.setValue(px)
+            msg.append(f"pixel {px:.4g} µm from metadata")
+        else:
+            msg.append("no pixel size in the metadata: enter it")
+        b = 1
+        rec_w = self._width(rec, self.dataset.text().strip()) if rec else None
+        if raw_w and rec_w and raw_w > rec_w:
+            b = 2 ** int(np.floor(np.log2(raw_w / rec_w) + 1e-6))
+        i = self.binning.findData(b)
+        if i >= 0:
+            self.binning.setCurrentIndex(i)
+        if rec_w:
+            msg.append(f"binning × {b} ({raw_w} → {rec_w} px)" if raw_w else f"binning × {b}")
+        self.src.setText(" · ".join(msg))
+        self._update_eff()
+        return True
+
+    def showEvent(self, ev):  # refresh from the Main tab whenever the tab is shown
+        super().showEvent(ev)
+        self.sync_from_host()
 
     # ------------------------------------------------------------------------------------------ helpers
     def _path_row(self, edit: QLineEdit) -> QWidget:
