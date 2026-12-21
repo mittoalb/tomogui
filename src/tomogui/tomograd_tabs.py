@@ -814,7 +814,9 @@ class TomogradPanel:
                      "geometry.detector_pixel_size_um or the value stored in the file), "
                      "delta/beta dimensionless. Phase retrieval runs only in the tomograd pipeline "
                      "(both Try and Full). Holotomography (multi-distance joint reconstruction) "
-                     "is available from tomograd's Python API only.")
+                     "is available from tomograd's Python API only. 'fused' (Paganin family + gridrec): the "
+                     "filter is applied inside gridrec, so no phase-retrieved projections are written or "
+                     "re-read (for volumes larger than memory; set tiling off, staging never).")
         lab.setWordWrap(True)
         lab.setStyleSheet("QLabel { color: gray; font-size: 9pt; }")
         self._tab("Phase").addWidget(lab)

@@ -183,7 +183,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "this node, one MPI rank per GPU; nodes = MPI over --hosts (one rank per listed GPU)")
     p.add_argument("--hosts", default="",
                    help="full, --gpu-mode nodes: 'host:gpu,gpu host2:gpu' (GPU indices per host; 'host' alone "
-                        "= one rank, tomograd picks the GPU); separators: space, '+' or ';'")
+                        "= every idle GPU of the host); unreachable hosts and busy GPUs are skipped and the slices "
+                        "are shared by the rest; separators: space, '+' or ';'")
+    p.add_argument("--fallback-gpu", default=None,
+                   help="GPU index used when Multi GPU finds at most one usable GPU (TomoGUI's Full GPU box)")
     return p
 
 
@@ -192,7 +195,8 @@ def parse_hosts(spec: str):
     'host' alone -> (host, []) (one rank). Raises ValueError on bad GPU indices."""
     import re
     out = []
-    for item in [x for x in re.split(r"[\s+;]+", spec or "") if x]:
+    spec = re.sub(r"[\'\"`]", " ", spec or "")        # quotes typed around the list or a host
+    for item in [x for x in re.split(r"[\s+;]+", spec) if x]:
         host, _, g = item.partition(":")
         gpus = [int(v) for v in g.split(",") if v.strip()] if g else []
         if not host:
@@ -225,13 +229,108 @@ def _idle_gpus():
     """Indices of the idle GPUs of this node (tomograd's own choice: busy GPUs of other users are skipped)."""
     try:
         import torch
-        from tomograd.runtime.device import free_cuda_devices
         n = torch.cuda.device_count()
-        if n == 0:
-            return [], "no CUDA GPU visible"
+    except Exception as e:  # noqa: BLE001
+        return [], f"GPU query failed: {e}"
+    if n == 0:
+        return [], "no CUDA GPU visible"
+    try:
+        from tomograd.runtime.device import free_cuda_devices
+    except ImportError:
+        return [], ("this tomograd is too old to tell idle GPUs from busy ones (update it); not taking every "
+                    "GPU of a shared machine")
+    try:
         return free_cuda_devices(n)
     except Exception as e:  # noqa: BLE001
         return [], f"GPU query failed: {e}"
+
+
+_BUSY_MEM_FRAC, _BUSY_UTIL = 0.10, 20.0      # as tomograd's free_cuda_devices: a GPU above either is busy
+
+
+def _parse_smi(text):
+    """nvidia-smi 'index, memory.used, memory.total, utilization.gpu' lines -> {index: (used, total, util)}"""
+    out = {}
+    for line in (text or "").splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) != 4:
+            continue
+        try:
+            out[int(parts[0])] = (float(parts[1]), float(parts[2]), float(parts[3]))
+        except ValueError:
+            continue
+    return out
+
+
+def usable_gpus(listed, smi):
+    """Idle GPUs among ``listed`` (all GPUs of the host when empty) from parsed nvidia-smi rows; busy ones are
+    skipped. Returns (gpus, skipped) with skipped = [(gpu, reason)]."""
+    cand = list(listed) if listed else sorted(smi)
+    keep, skipped = [], []
+    for g in cand:
+        if g not in smi:
+            skipped.append((g, "no such GPU"))
+            continue
+        used, total, util = smi[g]
+        if total > 0 and used / total > _BUSY_MEM_FRAC or util > _BUSY_UTIL:
+            skipped.append((g, f"busy ({used / 1024:.0f} GiB used, {util:.0f} % load)"))
+        else:
+            keep.append(g)
+    return keep, skipped
+
+
+def _is_local(host):
+    import socket
+    short = socket.gethostname().split(".")[0]
+    return host.split(".")[0] in (short, "localhost", "127.0.0.1")
+
+
+def probe_host(host, timeout=10.0):
+    """(smi_rows or None, reason): ssh without prompts (BatchMode) and a connect timeout, the tomograd executable
+    present on the host, nvidia-smi load of its GPUs."""
+    import subprocess
+    exe = _tomograd_exe()
+    remote = (f"test -x {exe} && echo TG_EXE_OK; nvidia-smi --query-gpu=index,memory.used,memory.total,"
+              "utilization.gpu --format=csv,noheader,nounits")
+    cmd = (["sh", "-c", remote] if _is_local(host) else
+           ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={int(timeout)}", "-o", "StrictHostKeyChecking=accept-new",
+            host, remote])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 10)
+    except subprocess.TimeoutExpired:
+        return None, "no answer (timeout)"
+    except OSError as e:
+        return None, f"cannot run ssh: {e}"
+    if "TG_EXE_OK" not in r.stdout:
+        err = (r.stderr or "").strip().splitlines()
+        if r.returncode == 255 or any("Permission denied" in x or "Could not resolve" in x for x in err):
+            return None, "ssh failed without a password prompt: " + (err[-1] if err else f"exit {r.returncode}")
+        return None, f"tomograd not found at {exe} on this host"
+    smi = _parse_smi(r.stdout)
+    if not smi:
+        return None, "no NVIDIA GPU visible (nvidia-smi gave nothing)"
+    return smi, ""
+
+
+def plan_layout(layout, probe=probe_host):
+    """Check every (host, gpus) entry in parallel and keep the reachable hosts with their idle GPUs.
+    Returns (kept_layout, notes) where notes are human-readable skip reasons."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1, min(16, len(layout)))) as ex:
+        res = list(ex.map(lambda hg: probe(hg[0]), layout))
+    kept, notes = [], []
+    for (host, gpus), (smi, why) in zip(layout, res):
+        if smi is None:
+            notes.append(f"{host}: skipped, {why}")
+            continue
+        keep, skipped = usable_gpus(gpus, smi)
+        for g, r in skipped:
+            notes.append(f"{host} GPU {g}: skipped, {r}")
+        if keep:
+            kept.append((host, keep))
+        else:
+            notes.append(f"{host}: skipped, no idle GPU")
+    return kept, notes
 
 
 def mpi_command(exe, cfg_path, layout, extra=None):
@@ -249,6 +348,8 @@ def mpi_command(exe, cfg_path, layout, extra=None):
     if "open" in os.path.basename(os.path.realpath(mpirun)).lower() or os.path.exists(os.path.join(prefix, "bin",
                                                                                                     "ompi_info")):
         cmd += ["--prefix", prefix, "--bind-to", "none", "--mca", "pml", "ob1", "--mca", "btl", "self,vader,tcp"]
+        # never wait on an ssh password / host-key prompt (nobody can answer it from the GUI): fail fast instead
+        cmd += ["--mca", "plm_rsh_args", "-o BatchMode=yes -o ConnectTimeout=10"]
     cmd += shlex.split(os.environ.get("TOMOGUI_MPI_ARGS", "")) + env_args
     run = [exe, "recon", cfg_path, "--set", "distributed.enabled=true", "--set", "distributed.mode=mpi"] + list(extra or [])
     for i, (host, gpus) in enumerate(layout):
@@ -537,15 +638,25 @@ def main(argv=None) -> int:
                 return _fail(f"Multi node needs MPI: {why}", 2)
             if not TB_shared_ok(out_path):
                 _log(f"Multi node: the output {out_path} must be on a filesystem every node mounts", "WARNING")
+            _log(f"Multi node: checking {len(layout)} host(s) (ssh, tomograd, idle GPUs) ...")
+            sys.stdout.flush()
+            layout, notes = plan_layout(layout)
+            for nt in notes:
+                _log("Multi node: " + nt, "WARNING")
+            if not layout:
+                return _fail("Multi node: no usable host / GPU left (see the messages above)", 4)
             cmd = mpi_command(exe, cfg_path, layout, extra)
             _log(f"Multi node: {sum(max(1, len(g)) for _, g in layout)} rank(s) on "
                  + ", ".join(f"{h}" + (f" GPU {','.join(map(str, g))}" if g else "") for h, g in layout))
         else:
             idx, reason = _idle_gpus()
             if len(idx) <= 1:
-                _log(f"Multi GPU: only {len(idx)} usable GPU ({reason}); running on one GPU", "WARNING")
-                if idx:
-                    os.environ["CUDA_VISIBLE_DEVICES"] = str(idx[0])
+                one = str(idx[0]) if idx else args.fallback_gpu
+                _log(f"Multi GPU: {len(idx)} usable GPU ({reason}); running on one GPU"
+                     + (f" (GPU {one})" if one is not None else ""), "WARNING")
+                if one is not None:
+                    os.environ["CUDA_VISIBLE_DEVICES"] = str(one)
+                    cmd = [exe, "recon", cfg_path, "--set", "runtime.devices=[0]"] + extra
             elif why:
                 _log(f"Multi GPU without MPI ({why}): one process drives GPUs {idx}, which scales poorly; "
                      "install mpi4py + openmpi for one rank per GPU", "WARNING")

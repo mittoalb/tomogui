@@ -687,16 +687,21 @@ class TomoGUI(QWidget):
             "(host:GPU indices). Needs passwordless ssh, the same conda env on every host and the data and "
             "Recon Folder on a shared filesystem.")
         single_full_ops.addWidget(self.gpu_mode_box)
+        # the layout is stored as a 'host:gpus ...' string (saved with the other parameters), edited in a table
         self.gpu_hosts_input = QLineEdit()
-        self.gpu_hosts_input.setPlaceholderText("tomo2:1 tomo3:1")
-        self.gpu_hosts_input.setToolTip("Multi node: host:GPU[,GPU] entries separated by spaces")
-        self.gpu_hosts_input.setFixedWidth(150)
         self.gpu_hosts_input.setVisible(False)
-        single_full_ops.addWidget(self.gpu_hosts_input)
+        self.gpu_nodes_btn = QPushButton(" Nodes... ")
+        self.gpu_nodes_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
+        self.gpu_nodes_btn.setToolTip("Edit the hosts and GPUs of Multi node runs")
+        self.gpu_nodes_btn.clicked.connect(self._edit_gpu_nodes)
+        self.gpu_nodes_btn.setVisible(False)
+        single_full_ops.addWidget(self.gpu_nodes_btn)
 
         def _gpu_mode_changed(t):
-            self.gpu_hosts_input.setVisible(t == "Multi node")
+            self.gpu_nodes_btn.setVisible(t == "Multi node")
             self.cuda_full_box.setEnabled(t == "Single GPU")
+            if t == "Multi node" and not NodeTableDialog.active(self.gpu_hosts_input.text()):
+                self._edit_gpu_nodes()
         self.gpu_mode_box.currentTextChanged.connect(_gpu_mode_changed)
         self.full_btn = QPushButton(" Full ")
         self.full_btn.setStyleSheet("QPushButton { font-size: 11pt; font-weight:bold; }")
@@ -1162,6 +1167,7 @@ class TomoGUI(QWidget):
         self._build_Performance_tab()
         self._build_ai_tab()
         self._build_advanced_config_tab()
+        self._build_fsc_tab()
         self._build_tomograd_tabs()
         # Progress bar
         # self.progress = QProgressBar()
@@ -3331,6 +3337,19 @@ class TomoGUI(QWidget):
             return "fine"
 
         # ===== advanced config tab====
+    def _build_fsc_tab(self):
+        """Resolution tab: Fourier shell correlation of a reconstructed volume (both backends)."""
+        try:
+            from .fsc_tab import FSCTab
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            self.fsc_tab = FSCTab(self)
+            scroll.setWidget(self.fsc_tab)
+            self.tabs.addTab(scroll, "Resolution")
+        except Exception as e:  # noqa: BLE001
+            self.fsc_tab = None
+            self.log_output.append(f'<span style="color:orange;">Resolution (FSC) tab unavailable: {e}</span>')
+
     def _build_advanced_config_tab(self):
         config_tab = QWidget()
         self.tabs.addTab(config_tab, "Advanced Config")
@@ -3710,7 +3729,7 @@ class TomoGUI(QWidget):
         tg = self._tg_mode()
         if getattr(self, "gpu_mode_box", None) is not None:   # Single / Multi GPU / Multi node: tomograd only
             self.gpu_mode_box.setVisible(tg)
-            self.gpu_hosts_input.setVisible(tg and self.gpu_mode_box.currentText() == "Multi node")
+            self.gpu_nodes_btn.setVisible(tg and self.gpu_mode_box.currentText() == "Multi node")
             self.cuda_full_box.setEnabled(not tg or self.gpu_mode_box.currentText() == "Single GPU")
         for page in self._tomocupy_tab_pages:
             self.tabs.setTabVisible(self.tabs.indexOf(page), not tg)
@@ -8740,13 +8759,22 @@ class TomoGUI(QWidget):
             f'--nsino {ns}</span>')
         return list(cmd) + ["--nsino", str(ns)]
 
+    def _edit_gpu_nodes(self):
+        known = sorted((getattr(self, "machine_config", None) or {}).keys())
+        dlg = NodeTableDialog(self, self.gpu_hosts_input.text(), known)
+        if dlg.exec_() == QDialog.Accepted:
+            self.gpu_hosts_input.setText(dlg.spec())
+            act = NodeTableDialog.active(dlg.spec())
+            self.gpu_nodes_btn.setToolTip(f"Multi node hosts: {act or '(none ticked)'}")
+            self.log_output.append(f"Multi node layout: {act or '(no host ticked)'}")
+
     def _gpu_mode(self):
         """('single'|'multi'|'nodes', hosts) of the GPU mode selector (tomograd mode only)."""
         box = getattr(self, "gpu_mode_box", None)
         if box is None or not self._tg_mode():
             return "single", ""
         mode = {"Multi GPU": "multi", "Multi node": "nodes"}.get(box.currentText(), "single")
-        return mode, self.gpu_hosts_input.text().strip()
+        return mode, NodeTableDialog.active(self.gpu_hosts_input.text())
 
     def _inject_gpu_mode(self, cmd):
         """tomograd Full: pass --gpu-mode (and --hosts) to tomogui-tomograd. Returns (cmd, multi)."""
@@ -8756,7 +8784,7 @@ class TomoGUI(QWidget):
         mode, hosts = self._gpu_mode()
         if mode == "single":
             return cmd, False
-        cmd = list(cmd) + ["--gpu-mode", mode]
+        cmd = list(cmd) + ["--gpu-mode", mode, "--fallback-gpu", str(self.cuda_full_box.value())]
         if mode == "nodes":
             cmd += ["--hosts", hosts]
         return cmd, True
@@ -11129,3 +11157,109 @@ def _open_zarr_volume(path):
         return _ZarrVolume(arr)
     except Exception:
         return None
+
+
+
+class NodeTableDialog(QDialog):
+    """Editable table of the Multi node layout: one row per host, a Use tick, the host name and its GPU indices
+    (comma separated; empty = one rank, tomograd picks the GPU). Read / written as the 'host:gpu,gpu ...' string
+    tomogui-tomograd --hosts takes; unticked rows are kept in the string as '#host:gpus' so they come back."""
+
+    def __init__(self, parent=None, spec="", known_hosts=()):
+        super().__init__(parent)
+        self.setWindowTitle("Multi node: hosts and GPUs")
+        self.resize(460, 320)
+        lay = QVBoxLayout(self)
+        info = QLabel("One MPI rank per GPU; empty GPUs = every idle GPU of the host. Before each run the hosts "
+                      "are checked: unreachable hosts and busy GPUs are skipped and the slices are shared by the "
+                      "rest. Needs passwordless ssh between the hosts, the same conda env on every host and the "
+                      "data and Recon Folder on a shared filesystem.")
+        info.setWordWrap(True)
+        lay.addWidget(info)
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Use", "Host", "GPUs (e.g. 0,1; empty = idle ones)"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.table.verticalHeader().setVisible(False)
+        lay.addWidget(self.table, 1)
+        rows = self.parse(spec)
+        if not rows:
+            rows = [(False, h, "") for h in known_hosts]
+        for use, host, gpus in rows:
+            self.add_row(host, gpus, use)
+        btns = QHBoxLayout()
+        add = QPushButton("Add host")
+        add.clicked.connect(lambda: self.add_row("", "", True))
+        rm = QPushButton("Remove selected")
+        rm.clicked.connect(self.remove_selected)
+        btns.addWidget(add)
+        btns.addWidget(rm)
+        btns.addStretch(1)
+        self.total = QLabel("")
+        btns.addWidget(self.total)
+        lay.addLayout(btns)
+        ok_row = QHBoxLayout()
+        ok_row.addStretch(1)
+        ok = QPushButton("OK")
+        ok.setDefault(True)
+        ok.clicked.connect(self.accept)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        ok_row.addWidget(ok)
+        ok_row.addWidget(cancel)
+        lay.addLayout(ok_row)
+        self.table.itemChanged.connect(lambda *_: self._update_total())
+        self._update_total()
+
+    @staticmethod
+    def parse(spec):
+        """'tomo2:1 #tomo4:1 tomo5:0,1' -> [(True, 'tomo2', '1'), (False, 'tomo4', '1'), (True, 'tomo5', '0,1')]"""
+        import re
+        out = []
+        for item in [x for x in re.split(r"[\s+;]+", re.sub(r"[\'\"`]", " ", spec or "")) if x]:
+            use = not item.startswith("#")
+            host, _, g = item.lstrip("#").partition(":")
+            if host:
+                out.append((use, host, g))
+        return out
+
+    def add_row(self, host, gpus, use=True):
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        chk = QTableWidgetItem()
+        chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        chk.setCheckState(Qt.Checked if use else Qt.Unchecked)
+        self.table.setItem(r, 0, chk)
+        self.table.setItem(r, 1, QTableWidgetItem(str(host)))
+        self.table.setItem(r, 2, QTableWidgetItem(str(gpus)))
+        if not host:
+            self.table.editItem(self.table.item(r, 1))
+
+    def remove_selected(self):
+        for r in sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True):
+            self.table.removeRow(r)
+        self._update_total()
+
+    def rows(self):
+        out = []
+        for r in range(self.table.rowCount()):
+            host = (self.table.item(r, 1).text() if self.table.item(r, 1) else "").strip()
+            gpus = (self.table.item(r, 2).text() if self.table.item(r, 2) else "").replace(" ", "").strip(",")
+            use = self.table.item(r, 0) is not None and self.table.item(r, 0).checkState() == Qt.Checked
+            if host:
+                out.append((use, host, gpus))
+        return out
+
+    def _update_total(self):
+        n = sum(max(1, len([g for g in gp.split(",") if g])) for use, _, gp in self.rows() if use)
+        h = sum(1 for use, _, _ in self.rows() if use)
+        self.total.setText(f"{n} rank(s) on {h} host(s)")
+
+    def spec(self):
+        return " ".join(("" if use else "#") + host + (f":{gpus}" if gpus else "") for use, host, gpus in self.rows())
+
+    @staticmethod
+    def active(spec):
+        """Only the ticked hosts of a spec (what is passed to --hosts)."""
+        return " ".join(h + (f":{g}" if g else "") for use, h, g in NodeTableDialog.parse(spec) if use)
