@@ -127,6 +127,7 @@ Table of Contents
    user_guide/batch_processing
    user_guide/cli
    user_guide/tomograd_mode
+   user_guide/resolution
    user_guide/themes
 
 .. toctree::

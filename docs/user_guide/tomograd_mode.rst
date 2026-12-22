@@ -249,3 +249,157 @@ listed once in the log and ignored.
 From the command line: ``tomogui-cli try|full ... --backend tomograd
 --tomograd-config my.yaml``, or run a saved YAML directly with
 ``tomograd recon my.yaml``.
+
+Backend tomograd-tomocupy (TomoCuPy tabs, tomograd engine)
+----------------------------------------------------------
+
+With backend ``tomograd-tomocupy`` TomoGUI keeps the TomoCuPy tabs and runs
+tomograd's TomoCuPy-flag-compatible CLI ``tomograd-tomocupy`` (it may live in
+its own conda env, see *Executable resolution*). It writes TomoCuPy's files at
+TomoCuPy's paths, so Try, View Try, Full, View Full, AI Reco, CamRot, the
+Recon Folder bar, batch processing and TomoLog work unchanged. TomoGUI adapts
+the command line and tells you in the log what tomograd does differently.
+
+**What reaches tomograd.** Every Try / Full / AI / batch command is built from
+the tabs exactly as for TomoCuPy, then:
+
+* **Save format names.** TomoGUI uses current TomoCuPy's names
+  (``h5`` = one HDF5 file, ``h5links`` = virtual dataset over a ``_parts/``
+  folder); ``tomograd-tomocupy`` implements TomoCuPy 1.0.4's, so TomoGUI
+  passes ``h5`` as ``h5nolinks`` and ``h5links`` as ``h5``. With the
+  ``--save-format`` row unticked, a Full gets ``--save-format h5nolinks``
+  (TomoCuPy's default: one ``<scan>_rec.h5``), unless an Advanced Config file is
+  used (the file decides).
+* **AI Reco / AI COR** need no model files: tomograd reconstructs the try
+  candidates and writes the sharpest (histogram entropy) to
+  ``center_of_rotation.txt``. The AI COR tab's model and inference fields are
+  not sent; ``--save-test-results`` is dropped (no score file, so the minimum
+  score gate is skipped).
+* **Never to TomoCuPy.** ``--double-fov-mode`` and ``--export-config`` are
+  tomograd-only; they are removed from every command when the backend is
+  ``tomocupy``.
+
+**Notes in the log.** Before a run, TomoGUI lists (orange; once per minute for
+the same list, so a batch does not repeat it) every chosen option that tomograd
+approximates or ignores, with ``tomograd-tomocupy``'s own wording (its tables
+are read from tomograd when it is importable in TomoGUI's env, otherwise a copy
+is used). Options that make it fail (laminography) are shown in red. The CLI
+prints the same warnings when it runs.
+
+.. list-table:: GUI option → tomograd (via ``tomograd-tomocupy``)
+   :header-rows: 1
+
+   * - GUI option (tab)
+     - tomograd
+   * - Try (Main): COR, ``--center-search-width/-step``, ``--nsino`` (Auto nsino)
+     - one slice per candidate centre (TomoCuPy's candidates and try TIFF names)
+   * - Full (Main), Auto rows, ``--start-row/--end-row`` (Performance)
+     - streaming reconstruction of ``input.rows``, multi-GPU (all visible GPUs)
+   * - COR method *auto*, ``--rotation-axis-method sift | vo | entropy``
+     - approximated: phase correlation of the 0/180° projections (note)
+   * - AI Reco / AI COR (fine / full)
+     - approximated: sharpest try slice (no model, note)
+   * - Auto COR / Auto COR selected (Main)
+     - tomograd ``find_center`` in a helper process (needs tomograd in TomoGUI's env)
+   * - double FOV choice (Reconstruction; see below)
+     - ``--file-type double_fov --double-fov-mode auto | fold | pad``
+   * - ``--binning`` (Reconstruction)
+     - rows and columns binned on read; binned centre ``(c - (f-1)/2) / f``
+       (TomoCuPy: ``c / f``, note)
+   * - ``--start-column/--end-column``, ``--start-proj/--end-proj``, ``--blocked-views``
+       (Performance, Geometry, blocked-view detection)
+     - detector crop / view selection, TomoCuPy semantics
+   * - ``--remove-stripe-method fw | ti`` (Rings)
+     - approximated: tomograd ``mean`` stripe removal (note); fw/ti parameters
+       accepted without effect
+   * - ``--remove-stripe-method vo-all``
+     - approximated: tomograd ``sort`` with ``--vo-all-sm-size`` (note)
+   * - ``--retrieve-phase-method paganin | Gpaganin`` (Phase, ``recon_steps`` only)
+     - tomograd Paganin (mm / µm / keV converted; ``alpha = 0`` uses
+       ``--retrieve-phase-delta-beta``; with binning the pixel size is scaled, note)
+   * - ``--retrieve-phase-method FourierFilter | farago | FF``
+     - not implemented: no phase retrieval (note)
+   * - ``--fbp-filter``, ``--reconstruction-algorithm``, ``--minus-log``,
+       ``--flat-linear``, ``--bright-ratio``, ``--pre-processing``, ``--nsino-per-chunk``
+     - mapped (``--fbp-filter none`` → ramp, note)
+   * - ``--dezinger``, ``--dezinger-threshold``
+     - approximated: 2D median outlier removal (note)
+   * - ``--dtype float16`` (Performance)
+     - float16 output, fp32 compute (note)
+   * - ``--save-format`` (Data)
+     - see *Save format names*; ``h5sino`` → virtual h5 (note); ``zarr`` → OME-Zarr
+   * - ``--zarr-compression``, ``--zarr-chunk`` (Data), ``--rotation-axis-entropy-mask``
+     - accepted, ignored (note)
+   * - Hardening tab (``--beam-hardening-method standard``)
+     - ignored (note)
+   * - ``--rotate-proj-angle`` ≠ 0 (Geometry)
+     - ignored (note)
+   * - ``--lamino-angle`` ≠ 0 (Geometry)
+     - error: use backend ``tomograd`` (geometry type laminography)
+   * - Performance threads / ``--nproj-per-chunk``
+     - accepted without effect
+   * - Advanced Config (``--config`` file)
+     - read by ``tomograd-tomocupy`` (TomoCuPy 1.0.4 sections)
+
+Double field of view (360°, axis near the edge)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With TomoCuPy the Reconstruction tab has the ``--file-type`` row (tick it and
+choose ``double_fov``). With ``tomograd-tomocupy`` that row is replaced by the
+choice **double FOV (360°)**:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Choice
+     - Command line
+     - What tomograd does
+   * - ``off``
+     - (nothing)
+     - standard scan
+   * - ``auto``
+     - ``--file-type double_fov --double-fov-mode auto``
+     - ``fold`` when the views cover a full, uniform 360°, else ``pad``
+   * - ``fold``
+     - ``--file-type double_fov --double-fov-mode fold``
+     - each view is completed with the interpolated opposite view: half the
+       views are reconstructed, faster; matches ``pad`` to about 1.4 %
+   * - ``pad``
+     - ``--file-type double_fov --double-fov-mode pad``
+     - TomoCuPy's ``pad360`` (taper of the overlap, zero padding to twice the width)
+
+The output grid (``2n × 2n``) and orientation are TomoCuPy's in every mode.
+Switching the backend carries the setting over (a ticked ``double_fov`` row
+becomes ``auto``; ``fold`` / ``pad`` become the ticked ``double_fov`` row for
+TomoCuPy, which always pads). The choice is saved with the parameters.
+
+Export tomograd config (YAML) for HPC
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The **Export tomograd YAML** button (Main tab, next to the backend box; shown
+for ``tomograd-tomocupy``) writes a standalone tomograd config for a full
+reconstruction of the selected scan with the current tabs, the Full COR method
+(manual: the file's COR cell, else the Try-bar COR) and the Recon Folder
+output path. It runs::
+
+   tomograd-tomocupy recon_steps --reconstruction-type full --file-name SCAN.h5 \
+       --rotation-axis-auto manual --rotation-axis C ... --export-config FILE.yaml
+
+which writes ``FILE.yaml`` and exits without reconstructing; the log shows the
+path. On a cluster (Polaris, Aurora, ...) run it with the tomograd CLI::
+
+   tomograd recon FILE.yaml
+   mpiexec -n N tomograd recon FILE.yaml --set distributed.enabled=true
+
+The export uses the parameter tabs (an Advanced Config text is not exported)
+and needs a ``tomograd-tomocupy`` with ``--export-config`` (tomograd 2026-12 or
+later). Options that only the adapter implements (column crop, projection
+range / blocked views, bright ratio, linear flats) have no tomograd config
+equivalent: the export then fails and the log lists them. The double-FOV choice
+becomes ``geometry.double_fov: fold|pad``; with the axis in the left half the
+native run keeps tomograd's orientation (TomoCuPy turns that slice by 180 deg). With backend ``tomograd`` use the Run tab's **Save config for CLI**
+instead.
+
+From the command line, ``tomogui-cli ... --backend tomograd-tomocupy`` applies
+the same save-format translation, and ``ai-cor`` / ``ai-full`` need no
+``--model`` with a tomograd backend.

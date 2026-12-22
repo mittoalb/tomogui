@@ -127,7 +127,7 @@ The HDF5 viewer displays `data / data_white` with optional per-pixel shift (arro
 ---
 
 ### Resolution tab
-Fourier shell correlation (FSC) of a reconstruction: one volume (voxel-parity split, optimistic) or two independent half-data reconstructions (recommended); criteria ½-bit, 1-bit, 3σ, 2σ, 0.143, 0.5; pixel size × binning gives µm. Reads only a cube region.
+Fourier shell correlation (FSC) of a reconstruction: one volume (voxel-parity split, optimistic) or two independent half-data reconstructions (recommended); criteria ½-bit, 1-bit, 3σ, 2σ, 0.143, 0.5; pixel size × binning gives µm. Reads only a cube region. Fills itself from the scan selected in the Main tab: its full reconstruction, the pixel size from the scan's metadata, binning from raw vs reconstructed width ('Use selected scan' refills).
 
 ## Core concepts
 

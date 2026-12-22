@@ -66,6 +66,22 @@ path field → `$TOMOCUPY_EXE` → `PATH` → `~/miniconda3/envs/tomocupy/bin/to
 A TomoGUI installed in the TomoCuPy env is unchanged (no tomograd entry).
 Details: [docs/user_guide/tomograd_mode.rst](docs/user_guide/tomograd_mode.rst).
 
+Backend `tomograd-tomocupy` keeps the TomoCuPy tabs and runs tomograd's
+TomoCuPy-compatible CLI (TomoCuPy's file layout, so View / batch / TomoLog are
+unchanged). TomoGUI translates the save format names (`h5` → `h5nolinks`,
+`h5links` → `h5`), lists in the log every option tomograd approximates or
+ignores (stripe removal fw/ti/vo-all, AI COR without a model, beam hardening,
+...), and offers:
+
+* **double FOV (360°)** on the Reconstruction tab: `off | auto | fold | pad`
+  (`--file-type double_fov --double-fov-mode X`; fold = interpolated opposite
+  views, half the views, ~1.4 % from pad; pad = TomoCuPy's pad360);
+* **Export tomograd YAML** (Main tab): the current Full parameters as a
+  standalone tomograd config (`--export-config`) for `tomograd recon FILE.yaml`
+  on HPC clusters.
+
+Neither flag is ever passed to TomoCuPy.
+
 ## Resolution tab (FSC)
 
 Fourier shell correlation of a reconstructed volume, for TomoCuPy and tomograd output alike (TIFF slice folder,
@@ -78,8 +94,12 @@ of any size; place the region inside the sample.
   optimistic, because neighbouring voxels share noise after filtering or binning. Use it to compare reconstructions.
 * **Criteria**: ½-bit and 1-bit (van Heel & Schatz 2005), 3σ / 2σ, 0.143 (Rosenthal & Henderson 2003; resolution
   of the full-data map from two half-data maps), 0.5.
-* **Pixel size**: sample pixel size of the unbinned projections (filled from the main window) times the
-  reconstruction binning. Results: frequency [µm⁻¹], resolution as the period and as the half period [µm], and the
+* **Selected scan**: the tab fills itself from the scan selected in the Main tab: the volume is that scan's full
+  reconstruction (`<recon folder>/<name>_rec.h5`, `_rec/` TIFFs or `.zarr`), the pixel size comes from the scan's
+  metadata (`objective/resolution`, else detector pixel size / magnification) and the binning from raw width /
+  reconstructed width. It refreshes when the tab is shown after a new selection (manual edits for the same scan are
+  kept); *Use selected scan* refills it.
+* **Pixel size**: sample pixel size of the unbinned projections times the reconstruction binning. Results: frequency [µm⁻¹], resolution as the period and as the half period [µm], and the
   period in pixels. "≤" marks a curve that never crosses (resolution at or beyond the Nyquist limit of the analysis).
 * *Save CSV…* writes the curve and the thresholds. Scripts: `from tomogui.fsc import open_volume, read_roi, evaluate`.
 

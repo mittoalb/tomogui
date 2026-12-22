@@ -1541,7 +1541,8 @@ def build_ai_try_cmd(proj_file: str, session: Session,
     computed a seed already (row / top-bar / mid-width) — this builder does
     NOT fall back to middle_of_width itself, so callers stay in control.
     """
-    if not session.model_path:
+    tomocupy = session.backend == "tomocupy"
+    if tomocupy and not session.model_path:
         raise ValueError("session.model_path must be set for AI COR")
     cmd = _base_cmd(proj_file, "try", session)
     cmd += ["--rotation-axis-auto", "auto"]
@@ -1554,6 +1555,12 @@ def build_ai_try_cmd(proj_file: str, session: Session,
         cmd += ["--rotation-axis", f"{float(seed):.6g}"]
     cmd += ["--save-test-results"]
     cmd += list(session.extra_args)
+    if not tomocupy:
+        # tomograd (both backends): no AI model; the sharpest try slice is chosen (center_of_rotation.txt)
+        for f in ("--rotation-axis-method", "--ai-search-method", "--infer-model-path",
+                  "--bin-infer-model-path"):
+            cmd = _strip_flag(cmd, f)
+        return cmd + ["--rotation-axis-method", "ai", "--ai-search-method", session.ai_search_method]
     cmd = apply_ai_cor(cmd, session.model_path, session.ai_search_method,
                        session.bin_model_path)
     # Under recon_steps, preprocess once in level 1 and reuse it for level 2
@@ -1591,7 +1598,10 @@ def run_cmd(cmd: list[str], session: Session, *,
     Prepends ``env HDF5_USE_FILE_LOCKING=FALSE`` at the shell level too so
     the setting survives every possible env-inheritance quirk.
     """
-    prefixed = list(cmd)
+    from .tomograd_compat import adapt_cmd
+    # per-backend translation, as in the GUI: TomoCuPy never gets tomograd-only flags; tomograd-tomocupy gets
+    # TomoCuPy 1.0.4 save-format names (h5 -> h5nolinks, h5links -> h5)
+    prefixed = adapt_cmd(list(cmd), session.backend)
     if prefixed and prefixed[0] != "env":
         prefixed = ["env", "HDF5_USE_FILE_LOCKING=FALSE"] + prefixed
     if echo and not capture:

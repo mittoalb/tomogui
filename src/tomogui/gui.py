@@ -1,4 +1,4 @@
-import os, sys, glob, json, shutil, time, html
+import os, sys, glob, json, shutil, shlex, time, html
 import importlib.util
 
 # HDF5 file locking on NFS is broken (returns EAGAIN even when nothing holds
@@ -79,6 +79,7 @@ from .headless import (detect_blocked_views, format_blocked_views,
                        aligned_path_of, ALIGN_SUFFIX,
                        recon_exe, is_recon_exe, resolve_backend, RECON_BACKENDS)
 from .claude_panel import ClaudePanel
+from . import tomograd_compat as TC
 
 
 class SyncWatcher(QThread):
@@ -524,11 +525,20 @@ class TomoGUI(QWidget):
         self.tomograd_mode_label = QLabel("tomograd (this env)")
         self.tomograd_mode_label.setStyleSheet("QLabel { font-size: 10.5pt; color: gray; }")
         backend_ops.addWidget(self.tomograd_mode_label, 1)
+        self.export_tg_yaml_btn = QPushButton("Export tomograd YAML")
+        self.export_tg_yaml_btn.setStyleSheet("QPushButton { font-size: 10.5pt; }")
+        self.export_tg_yaml_btn.setToolTip(
+            "Write a standalone tomograd config (YAML) for a full reconstruction of the selected scan with\n"
+            "the current parameters and COR (tomograd-tomocupy --export-config; nothing is reconstructed).\n"
+            "Run it on a cluster with: tomograd recon FILE.yaml (multi-GPU / MPI: see tomograd's HPC guide).")
+        self.export_tg_yaml_btn.clicked.connect(self.export_tomograd_yaml)
+        backend_ops.addWidget(self.export_tg_yaml_btn)
 
         def _exe_fields(b):
             self.tomocupy_exe_input.setVisible(b == "tomocupy")
             self.tomograd_exe_input.setVisible(b == "tomograd-tomocupy")
             self.tomograd_mode_label.setVisible(b == "tomograd")
+            self.export_tg_yaml_btn.setVisible(b == "tomograd-tomocupy")
         self.recon_backend_box.currentTextChanged.connect(_exe_fields)
         _exe_fields(self.recon_backend_box.currentText())
         main_tab.addLayout(backend_ops)
@@ -1569,6 +1579,7 @@ class TomoGUI(QWidget):
         outer.addWidget(scroll)
 
         self.param_widgets = {}
+        self._param_row_labels = {}
         #add check box
         def _add_row(flag, kind, w, default=None, label_text=None, include=True):
             #include: show the checkbox, not--> always include in params
@@ -1618,6 +1629,7 @@ class TomoGUI(QWidget):
             form.addRow(label_widget, w)
 
             self.param_widgets[flag] = (kind, w, include_cb, default)
+            self._param_row_labels[flag] = label_widget
 
         def add_line(flag, placeholder="", tip="", width=240, include=True):
             w = QLineEdit()
@@ -1670,6 +1682,19 @@ class TomoGUI(QWidget):
 
 
         add_combo("--file-type", ["standard","double_fov"], default="standard") #opt-in via checkbox
+        # tomograd-tomocupy: the double-FOV option is a choice (off | auto | fold | pad) shown in place of
+        # the --file-type row; it maps to --file-type double_fov --double-fov-mode X (see _apply_double_fov_ui)
+        self.double_fov_label = QLabel("double FOV (360\u00b0)")
+        self.double_fov_box = QComboBox()
+        self.double_fov_box.addItems(list(TC.DOUBLE_FOV_CHOICES))
+        self.double_fov_box.setToolTip(
+            "360\u00b0 scan with the rotation axis near the detector edge (TomoCuPy --file-type double_fov).\n"
+            "off: standard scan.\n"
+            "auto: fold when the views cover a full uniform 360\u00b0, else pad (default).\n"
+            "fold: tomograd folds the opposite views (half the views, faster; matches pad to ~1.4 %).\n"
+            "pad: TomoCuPy's pad360 (taper + zero padding to twice the width).\n"
+            "Same output grid and orientation as TomoCuPy in every mode.")
+        form.addRow(self.double_fov_label, self.double_fov_box)
 
 
         add_dspin("--bright-ratio", 0.0, 1e9, step=0.1, default=1.0) #opt-in via checkbox
@@ -1741,6 +1766,47 @@ class TomoGUI(QWidget):
         box = getattr(self, "recon_backend_box", None)
         return (box is not None and box.currentText() == "tomograd"
                 and getattr(self, "tg_panel", None) is not None)
+
+    def _backend(self):
+        """Selected reconstruction backend (tomocupy | tomograd | tomograd-tomocupy)."""
+        box = getattr(self, "recon_backend_box", None)
+        return box.currentText() if box is not None else resolve_backend()
+
+    def _apply_double_fov_ui(self, *_):
+        """tomograd-tomocupy: the double-FOV choice (off | auto | fold | pad) replaces the --file-type row
+        of the Reconstruction tab; TomoCuPy keeps the --file-type row (checkbox + standard | double_fov).
+        The setting is carried over when the backend changes."""
+        entry = getattr(self, "param_widgets", {}).get("--file-type")
+        box = getattr(self, "double_fov_box", None)
+        if entry is None or box is None:
+            return
+        _kind, w, cb, _default = entry
+        tg = self._backend() == "tomograd-tomocupy"
+        prev = getattr(self, "_double_fov_ui_tg", None)
+        was_tg = False if prev is None else prev      # first call: tomograd syncs from the --file-type row
+        if tg and not was_tg:
+            on = cb is not None and cb.isChecked() and w.currentText() == "double_fov"
+            if on and box.currentText() == "off":
+                box.setCurrentText("auto")
+            elif not on:
+                box.setCurrentText("off")
+        elif was_tg and not tg:
+            on = box.currentText() != "off"
+            if cb is not None:
+                cb.setChecked(on)
+            w.setCurrentText("double_fov" if on else "standard")
+        self._double_fov_ui_tg = tg
+        label = getattr(self, "_param_row_labels", {}).get("--file-type")
+        if label is not None:
+            label.setVisible(not tg)
+        w.setVisible(not tg)
+        self.double_fov_label.setVisible(tg)
+        box.setVisible(tg)
+
+    def _double_fov_choice(self):
+        """off | auto | fold | pad for tomograd-tomocupy, from the choice box."""
+        box = getattr(self, "double_fov_box", None)
+        return box.currentText() if box is not None else "off"
 
     @staticmethod
     def _cmd_exe(cmd):
@@ -1912,6 +1978,8 @@ class TomoGUI(QWidget):
         exist on disk. Fine needs --infer-model-path. Full needs BOTH
         --bin-infer-model-path and --infer-model-path (the final run_rec
         stage of full still calls _find_center_ai)."""
+        if self._backend() == "tomograd-tomocupy":
+            return True      # tomograd picks the centre with its sharpness metric: no model files needed
         if ai_search_method is None:
             ai_search_method = self._current_ai_search_method()
         infer = self.ai_infer_model_path.text().strip()
@@ -1974,7 +2042,10 @@ class TomoGUI(QWidget):
         if self._tg_mode():
             return self.tg_panel.runner_args()
         args = []
+        tg_cli = self._backend() == "tomograd-tomocupy"
         for flag, (kind, w, include_cb, _default) in self.param_widgets.items():
+            if tg_cli and flag == "--file-type":
+                continue             # the double-FOV choice below
             if include_cb is not None and not include_cb.isChecked():
                 continue
             if kind == "line":
@@ -1990,6 +2061,8 @@ class TomoGUI(QWidget):
                 args += [flag, str(w.value())]
             elif kind == "dspin":
                 args += [flag, str(w.value())]
+        if tg_cli:
+            args += TC.double_fov_args(self._double_fov_choice())
         return args
 
 
@@ -3308,6 +3381,8 @@ class TomoGUI(QWidget):
         method are not set (nothing else makes sense without a model)."""
         if not self._ai_model_paths_ok():
             return []
+        if self._backend() == "tomograd-tomocupy":
+            return []        # the model / inference flags are not used by tomograd
         args = []
         for flag, (kind, w, include_cb, _default) in self.ai_widgets.items():
             if include_cb is not None and not include_cb.isChecked():
@@ -3727,6 +3802,7 @@ class TomoGUI(QWidget):
     def _apply_backend_mode(self, *_):
         """Show the tomograd tabs in tomograd mode, the TomoCuPy tabs otherwise."""
         tg = self._tg_mode()
+        self._apply_double_fov_ui()
         if getattr(self, "gpu_mode_box", None) is not None:   # Single / Multi GPU / Multi node: tomograd only
             self.gpu_mode_box.setVisible(tg)
             self.gpu_nodes_btn.setVisible(tg and self.gpu_mode_box.currentText() == "Multi node")
@@ -4137,6 +4213,7 @@ class TomoGUI(QWidget):
             "recon_backend":   self.recon_backend_box.currentText(),
             "tomograd_exe":    self.tomograd_exe_input.text(),
             "tomocupy_exe":    self.tomocupy_exe_input.text(),
+            "double_fov_mode": self._double_fov_choice(),
         }
         if getattr(self, "tg_panel", None) is not None:
             params["tomograd"] = self.tg_panel.get_state()
@@ -4178,6 +4255,8 @@ class TomoGUI(QWidget):
                 self.tomograd_exe_input.setText(params.get("tomograd_exe") or "")
             if "tomocupy_exe" in params:
                 self.tomocupy_exe_input.setText(params.get("tomocupy_exe") or "")
+            if params.get("double_fov_mode") in TC.DOUBLE_FOV_CHOICES:
+                self.double_fov_box.setCurrentText(params["double_fov_mode"])
             if "tomograd" in params and getattr(self, "tg_panel", None) is not None:
                 if self._tg_mode() and self.tg_panel.edited_since_load():
                     # values typed since the last file switch apply to the file selected now: restoring the
@@ -4916,6 +4995,7 @@ class TomoGUI(QWidget):
         # dataset path tomocupy treats --out-path-name as.
         cmd = self._inject_recon_folder(cmd, proj_file=proj_file)
         cmd = self._inject_blocked_views(cmd)
+        cmd = self._adapt_backend_cmd(cmd)
         self._warn_recon_ignored(cmd)
         cmd = self._inject_auto_nsino(cmd)
         cmd = self._inject_auto_rows(cmd)
@@ -6001,6 +6081,7 @@ class TomoGUI(QWidget):
         # per-dataset flags are injected here.
         cmd = self._inject_recon_folder(cmd, proj_file=self._cmd_value(cmd, "--file-name"))
         cmd = self._inject_blocked_views(cmd)
+        cmd = self._adapt_backend_cmd(cmd)
         self._warn_recon_ignored(cmd)
         cmd = self._inject_auto_nsino(cmd)
         cmd = self._inject_auto_rows(cmd)
@@ -8838,6 +8919,130 @@ class TomoGUI(QWidget):
             f'{rows[0]}-{rows[1]}</span>')
         return list(cmd) + ["--start-row", str(rows[0]), "--end-row", str(rows[1])]
 
+    def _adapt_backend_cmd(self, cmd, warn=True):
+        """The command line for the selected backend (tomograd_compat.adapt_cmd): TomoCuPy never gets the
+        tomograd-only flags; for tomograd-tomocupy the save format names are translated and the options
+        tomograd approximates or ignores are listed in the log (CLI semantics, once per minute for the same
+        list so a batch does not repeat it for every file)."""
+        if not cmd or not isinstance(cmd, list) or not is_recon_exe(self._cmd_exe(cmd)):
+            return cmd
+        backend = self._backend()
+        cmd = TC.adapt_cmd(cmd, backend)
+        if warn and backend == "tomograd-tomocupy" and TC.exe_name(cmd) == TC.TOMOGRAD_TOMOCUPY:
+            self._log_tomograd_notes(TC.compat_notes(cmd))
+        return cmd
+
+    def _log_tomograd_notes(self, notes):
+        if not notes:
+            return
+        key = tuple(notes)
+        now = time.monotonic()
+        last = getattr(self, "_tg_notes_last", (None, 0.0))
+        if last[0] == key and now - last[1] < 60.0:
+            return
+        self._tg_notes_last = (key, now)
+        errs, warns = TC.split_notes(notes)
+        for e in errs:
+            self.log_output.append(f'<span style="color:red;">tomograd-tomocupy: {html.escape(e)}</span>')
+        if warns:
+            self.log_output.append(
+                '<span style="color:darkorange;">tomograd-tomocupy differs from TomoCuPy for these options:</span>')
+            for w in warns:
+                self.log_output.append(f'<span style="color:darkorange;">&nbsp;&nbsp;- {html.escape(w)}</span>')
+
+    def _export_tomograd_cmd(self, proj_file, cor, yaml_path):
+        """tomograd-tomocupy command that writes the tomograd YAML of a full reconstruction of ``proj_file``
+        (Full's recon type and parameters, Recon Folder output path, ``cor`` None = auto) to ``yaml_path``."""
+        cor_args = (["--rotation-axis-auto", "auto"] if cor is None
+                    else ["--rotation-axis-auto", "manual", "--rotation-axis", str(cor)])
+        cmd = [self._recon_exe(), self.recon_way_box_full.currentText(),
+               "--reconstruction-type", "full", "--file-name", proj_file] + cor_args
+        cmd += self._gather_params_args()
+        cmd += self._gather_rings_args()
+        cmd += self._gather_bhard_args()
+        cmd += self._gather_phase_args()
+        cmd += self._gather_Geometry_args()
+        cmd += self._gather_Data_args()
+        cmd += self._gather_Performance_args()
+        cmd = self._inject_recon_folder(cmd, proj_file=proj_file)
+        cmd = self._inject_blocked_views(cmd)
+        cmd = self._adapt_backend_cmd(cmd)
+        return TC.export_config_cmd(cmd, yaml_path)
+
+    def _export_cor(self, proj_file):
+        """COR for the export: the file's COR cell, else the Try-bar COR; None (auto) when Full uses auto."""
+        if self.cor_full_method.currentText() != "manual":
+            return None
+        for txt in (self._row_cor_text(proj_file), self.cor_input.text().strip()):
+            try:
+                return float(txt)
+            except (TypeError, ValueError):
+                continue
+        raise ValueError("no COR: set the COR column of the file or the Try-bar COR")
+
+    def export_tomograd_yaml(self, yaml_path=None):
+        """Export tomograd config (YAML): tomograd-tomocupy with the current Full flags plus --export-config
+        writes a standalone tomograd config (for ``tomograd recon FILE.yaml`` on HPC clusters) and exits
+        without reconstructing. Runs locally in the background; returns the QProcess (None if not started)."""
+        if self._backend() != "tomograd-tomocupy":
+            self.log_output.append('<span style="color:orange;">Export tomograd YAML needs the backend '
+                                   'tomograd-tomocupy (tomograd backend: Run tab, Save config for CLI)</span>')
+            return None
+        proj_file = self.highlight_scan
+        if not proj_file:
+            self.log_output.append('<span style="color:red;">Export tomograd YAML: select a scan first</span>')
+            return None
+        try:
+            cor = self._export_cor(proj_file)
+        except ValueError as e:
+            self.log_output.append(f'<span style="color:red;">Export tomograd YAML: {e}</span>')
+            return None
+        if not yaml_path:
+            stem = os.path.splitext(os.path.basename(proj_file))[0]
+            start = os.path.join(self._recon_folder() or os.path.dirname(proj_file), f"{stem}.tomograd.yaml")
+            yaml_path, _ = QFileDialog.getSaveFileName(self, "Export tomograd config (YAML)", start,
+                                                       "tomograd YAML (*.yaml *.yml)")
+            if not yaml_path:
+                return None
+            if not yaml_path.endswith((".yaml", ".yml")):
+                yaml_path += ".yaml"
+        if self.use_conf_box.isChecked():
+            self.log_output.append('<span style="color:orange;">Export tomograd YAML uses the parameter tabs '
+                                   '(the Advanced Config text is not exported)</span>')
+        cmd = self._export_tomograd_cmd(proj_file, cor, yaml_path)
+        self.log_output.append(f'\U0001f4dd export tomograd YAML: {shlex.join(cmd)}')
+        p = QProcess(self)
+        p.setProcessChannelMode(QProcess.MergedChannels)
+        out = []
+        p.readyReadStandardOutput.connect(
+            lambda: out.append(bytes(p.readAllStandardOutput()).decode(errors="ignore")))
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("HDF5_USE_FILE_LOCKING", "FALSE")
+        p.setProcessEnvironment(env)
+
+        def _done(code, _status):
+            text = "".join(out).strip()
+            if code == 0 and os.path.exists(yaml_path):
+                self.log_output.append(
+                    f'<span style="color:green;">tomograd config written: {html.escape(yaml_path)}</span>')
+                self.log_output.append(f'&nbsp;&nbsp;on a cluster: tomograd recon {html.escape(yaml_path)}')
+                self._last_tomograd_yaml = yaml_path
+            else:
+                if "export-config" in text and ("unrecognized" in text or "unknown" in text):
+                    text += "\n(this tomograd-tomocupy has no --export-config: update tomograd)"
+                self.log_output.append(
+                    f'<span style="color:red;">Export tomograd YAML failed (exit {code}): '
+                    f'{html.escape(text[-2000:])}</span>')
+
+        def _err(_e):
+            self.log_output.append(f'<span style="color:red;">Export tomograd YAML: {html.escape(p.errorString())}</span>')
+
+        p.finished.connect(_done)
+        p.errorOccurred.connect(_err)
+        self._export_proc = p
+        p.start(str(cmd[0]), [str(a) for a in cmd[1:]])
+        return p
+
     def _warn_recon_ignored(self, cmd):
         """Warn when ``tomocupy recon`` is given settings it discards.
 
@@ -10945,6 +11150,7 @@ class TomoGUI(QWidget):
                     continue
             cmd = self._try_cmd_from_gui(path, cor)
             cmd = self._inject_blocked_views(self._inject_recon_folder(cmd, proj_file=path))
+            cmd = self._adapt_backend_cmd(cmd, warn=False)
             lines.append("Try command with the current GUI parameters:")
             lines.append("  " + shlex.join(cmd))
         else:

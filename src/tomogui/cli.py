@@ -59,6 +59,8 @@ def _make_session(args, model_required: bool = False) -> H.Session:
     model = getattr(args, "model", None)
     bin_model = getattr(args, "bin_model", None)
     method = getattr(args, "ai_search_method", "fine")
+    if model_required and H.resolve_backend(getattr(args, "backend", None)) != "tomocupy":
+        model_required = False   # tomograd picks the centre with its sharpness metric: no model files
     if model_required and not (model and os.path.isfile(model)):
         _die(f"AI operation requires --model pointing at valid weights "
              f"(got {model!r})")

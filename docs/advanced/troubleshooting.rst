@@ -31,6 +31,19 @@ Changes to source do not take effect
 
       python -c "import tomogui, inspect; print(inspect.getfile(tomogui))"
 
+``pip install .`` says "File 'setup.py' not found"
+   An old pip (Python 2.7) runs instead of the conda env's pip, usually because an
+   old Python directory is ahead of the env in ``PATH``. TomoGUI builds from
+   ``pyproject.toml`` and needs no ``setup.py``. Check and work around:
+
+   .. code-block:: bash
+
+      which python; python -m pip --version
+      $CONDA_PREFIX/bin/python -m pip install --no-deps .
+
+   Remove the old Python directory from ``PATH`` in the shell start-up files
+   (``~/.cshrc``, ``~/.bashrc``) and log out of the desktop once.
+
 Reconstruction
 --------------
 
